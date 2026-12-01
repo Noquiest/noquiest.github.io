@@ -1,0 +1,101 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <!-- Сообщает браузеру, что сайт уже тёмный -->
+    <meta name="color-scheme" content="dark">
+    <meta name="darkreader-lock">
+    <title>@</title>
+
+    <!-- Мгновенно красит экран в чёрный ещё до загрузки style.css -->
+    <style>
+        html, body { background-color: #000000; }
+    </style>
+    <link rel="stylesheet" href="./style.css">
+</head>
+<body>
+    <!-- Чёрный экран выбора при входе -->
+    <div id="entry-overlay">
+        <div class="entry-buttons">
+            <button class="choice-btn" data-video="Source/porsche.mp4" data-weather="snow">
+                <img src="Source/icons/porsche.png" alt="Porsche">
+            </button>
+
+            <button class="choice-btn" data-video="Source/nissan.mp4" data-weather="snow">
+                <img src="Source/icons/nissan.png" alt="Nissan">
+            </button>
+
+            <button class="choice-btn" data-video="Source/lexus2.mp4" data-weather="rain">
+                <img src="Source/icons/lexus.png" alt="Lexus">
+            </button>
+        </div>
+    </div>
+
+    <canvas id="particles"></canvas>
+
+    <div class="main_div">
+
+        <div class="video">
+            <!-- Источник видео задаётся в script.js после выбора на входном экране -->
+            <video class="bg-video" playsinline></video>
+        </div>
+
+        <div class="sub-5-div">
+            <div>
+                <img src="Source/avatar.jpg" alt="" class="avatar">
+            </div>
+
+            <canvas id="trail-canvas"></canvas>
+
+            <div class="player-controls">
+                <div class="volume-control">
+                    <input type="range" id="volume-slider" min="0" max="1" step="0.01" value="0.5">
+                    <button id="mute-btn" title="Вкл/Выкл звук"><img src="Source/icons/volume.png"></button>
+                </div>
+                <button id="to-music-btn" class="p-btn" title="Переключить на музыку" aria-label="Переключить на музыку">
+                    <svg class="icon-music" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 18V5l12-2v13"/><circle cx="6" cy="18" r="3"/><circle cx="18" cy="16" r="3"/></svg>
+                    <svg class="icon-video" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="23 7 16 12 23 17 23 7"/><rect x="1" y="5" width="15" height="14" rx="2" ry="2"/></svg>
+                </button>
+            </div>
+
+            <div class="text-block">
+                <h1>Nopix</h1>
+                <p id="bio-text">Something wicked this way comes. Thy end is NOW</p>
+            </div>
+
+            <div class="player_div" id="player-box">
+                <audio id="custom-audio" preload="metadata"></audio>
+                <div class="player-top">
+                    <span class="track-title" id="track-title">Loading...</span>
+                </div>
+
+                <div class="player-bottom">
+                    <div class="player-btns">
+                        <button id="prev-track-btn" class="p-btn"><img src="Source/icons/previous.png"></button>
+                        <button id="play-pause-btn" class="p-btn p-play"><img src="Source/icons/play-button.png"></button>
+                        <button id="next-track-btn" class="p-btn"><img src="Source/icons/next-button.png"></button>
+                        <button id="repeat-track-btn" class="p-btn p-repeat"><img src="Source/icons/repeat.png"></button>
+                    </div>
+                    <input type="range" id="track-progress" value="0" min="0" max="100" step="0.1">
+                    <span class="track-time" id="track-time">0:00 / 0:00</span>
+                </div>
+            </div>
+
+            <div class="mid_div">
+                <canvas id="audio-visualizer"></canvas>
+            </div>
+
+            <div class="buttons">
+                <a href="#" class="icon-btn"><img src="Source/icons/tg.png" alt=""></a>
+                <a href="#" class="icon-btn"><img src="Source/icons/ds.png" alt=""></a>
+                <a href="#" class="icon-btn"><img src="Source/icons/steam.png" alt=""></a>
+                <a href="#" class="icon-btn"><img src="Source/icons/steam.png" alt=""></a>
+                <a href="#" class="icon-btn"><img src="Source/icons/github.png" alt=""></a>
+            </div>
+        </div>
+    </div>
+
+    <script src="./script.js"></script>
+</body>
+</html>
