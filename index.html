@@ -22,11 +22,11 @@
                 <img src="Source/icons/porsche.png" alt="Porsche">
             </button>
 
-            <button class="choice-btn" data-video="Source/nissan.mp4" data-weather="snow">
+            <button class="choice-btn" data-video="Source/nissan.mp4" data-video-mobile="Source/mobile/nissan.mp4" data-weather="snow">
                 <img src="Source/icons/nissan.png" alt="Nissan">
             </button>
 
-            <button class="choice-btn" data-video="Source/lexus2.mp4" data-weather="rain">
+            <button class="choice-btn" data-video="Source/lexus2.mp4" data-video-mobile="Source/mobile/lexus2.mp4" data-weather="rain">
                 <img src="Source/icons/lexus.png" alt="Lexus">
             </button>
         </div>
@@ -38,12 +38,12 @@
 
         <div class="video">
             <!-- Источник видео задаётся в script.js после выбора на входном экране -->
-            <video class="bg-video" playsinline></video>
+            <video class="bg-video" playsinline webkit-playsinline preload="auto" disablepictureinpicture disableremoteplayback></video>
         </div>
 
         <div class="sub-5-div">
             <div>
-                <img src="Source/avatar.jpg" alt="" class="avatar">
+                <img src="Source/avatar.jpg" alt="" class="avatar" width="125" height="125" decoding="async">
             </div>
 
             <canvas id="trail-canvas"></canvas>
@@ -65,7 +65,7 @@
             </div>
 
             <div class="player_div" id="player-box">
-                <audio id="custom-audio" preload="metadata"></audio>
+                <audio id="custom-audio" preload="none"></audio>
                 <div class="player-top">
                     <span class="track-title" id="track-title">Loading...</span>
                 </div>
@@ -96,6 +96,6 @@
         </div>
     </div>
 
-    <script src="./script.js"></script>
+    <script src="./script.js" defer></script>
 </body>
 </html>

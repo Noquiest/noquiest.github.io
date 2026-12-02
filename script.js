@@ -5,6 +5,7 @@
        DOM и общее состояние
        ===================================================================== */
     const $ = (id) => document.getElementById(id);
+    const root = document.documentElement;
 
     const canvas = $('particles');
     const ctx = canvas.getContext('2d');
@@ -33,7 +34,10 @@
     const trackProgress = $('track-progress');
     const toMusicBtn = $('to-music-btn');
     const volumeControl = document.querySelector('.volume-control');
+
     const mobileQuery = window.matchMedia('(max-width: 800px)'); // тот же порог, что и в CSS
+    const coarsePointer = window.matchMedia('(pointer: coarse)');
+    const isTouchLike = () => coarsePointer.matches || mobileQuery.matches;
 
     const TAU = Math.PI * 2;
     const NORMAL_MODE = 'normal-mode';
@@ -44,18 +48,31 @@
         pause: 'Source/icons/pause.png',
         play: 'Source/icons/play-button.png',
     };
+    // Прогреваем иконки плеера, чтобы при первом нажатии не было мигания
+    Object.values(ICONS).forEach((src) => { new Image().src = src; });
 
+    // Треки 2 и 3 пока не загружены в Source/music — раскомментируй, когда файлы появятся.
+    // Иначе «следующий трек» и автопереход после первого трека ведут в пустоту.
     const playlist = [
         { title: 'Not Like Us by Kendrick Lamar', src: 'Source/music/track1.mp3' },
-        { title: 'Track 2 - Artist', src: 'Source/music/track2.mp3' },
-        { title: 'Track 3 - Artist', src: 'Source/music/track3.mp3' },
+        // { title: 'Track 2 - Artist', src: 'Source/music/track2.mp3' },
+        // { title: 'Track 3 - Artist', src: 'Source/music/track3.mp3' },
     ];
+
+    // Громкость хранится здесь, а не в video.volume / audio.volume: iOS Safari их игнорирует.
+    // Реальная громкость — GainNode (после первого касания); без Web Audio — запасной вариант через элементы.
+    let volume = 0.5;      // последняя ненулевая громкость
+    let isMuted = false;
+    let masterGain = null;
 
     let weatherMode = 'snow';
     let videoAudioFinished = false;
     let isVideoFlipped = false;
     let mouseX = 0;
     let mouseY = 0;
+    let started = false;   // пока открыт экран выбора, ничего не рисуем
+    let frameNo = 0;
+    let isNormal = false;  // карточка в «нормальном» (не инвертированном) режиме
 
     // localStorage может быть недоступен (приватный режим, file://) — не роняем скрипт
     const store = {
@@ -68,25 +85,157 @@
     };
 
     /* =====================================================================
+       Уровни качества
+       0 — как задумано; 1 — без размытия фона и «свечений»; 2 — минимум.
+       Уровень сам понижается, если устройство стабильно не тянет ~45 fps.
+       Принудительно: ?q=0 / ?q=1 / ?q=2.  Счётчик FPS: ?fps (или #fps).
+       ===================================================================== */
+    const params = new URLSearchParams(location.search);
+    const forcedTier = params.has('q') ? Math.min(2, Math.max(0, parseInt(params.get('q'), 10) || 0)) : null;
+    let tier = forcedTier ?? 0;
+    root.dataset.tier = String(tier);
+
+    const DESKTOP_SCALE = [1, 0.6, 0.35];   // доля частиц от максимума
+    const TOUCH_SCALE = [0.6, 0.4, 0.25];
+    const VIS_INTERVAL = [0, 33, 50];       // минимальный интервал перерисовки эквалайзера, мс
+    const MAX_SPARKS = [160, 100, 40];
+
+    const particleScale = () => (isTouchLike() ? TOUCH_SCALE : DESKTOP_SCALE)[tier];
+
+    const perf = { frames: 0, acc: 0, bad: 0, warmup: 120, hud: null, hudAcc: 0, hudFrames: 0 };
+
+    function setTier(next) {
+        tier = next;
+        root.dataset.tier = String(tier);
+        perf.frames = 0;
+        perf.acc = 0;
+        perf.bad = 0;
+        perf.warmup = 90;
+    }
+
+    function monitorFrame(dt) {
+        if (dt > 400 || document.hidden) {   // вернулись из фона — не считаем
+            perf.frames = 0;
+            perf.acc = 0;
+            return;
+        }
+
+        if (perf.hud) {
+            perf.hudAcc += dt;
+            perf.hudFrames++;
+            if (perf.hudAcc >= 500) {
+                const ms = perf.hudAcc / perf.hudFrames;
+                perf.hud.textContent = `${(1000 / ms).toFixed(0)} fps · ${ms.toFixed(1)} ms · tier ${tier}`;
+                perf.hudAcc = 0;
+                perf.hudFrames = 0;
+            }
+        }
+
+        if (forcedTier !== null || tier >= 2) return;
+        if (perf.warmup > 0) { perf.warmup--; return; }
+
+        perf.acc += dt;
+        if (++perf.frames === 90) {
+            const avg = perf.acc / perf.frames;
+            perf.bad = avg > 24 ? perf.bad + 1 : 0;   // >24 мс ≈ меньше 42 fps
+            perf.frames = 0;
+            perf.acc = 0;
+            if (perf.bad >= 2) setTier(tier + 1);
+        }
+    }
+
+    if (params.has('fps') || location.hash === '#fps') {
+        const hud = document.createElement('div');
+        hud.style.cssText =
+            'position:fixed;left:6px;top:6px;z-index:20000;padding:3px 7px;border-radius:6px;' +
+            'font:11px/1.3 monospace;color:#3f3;background:rgba(0,0,0,.65);pointer-events:none';
+        document.body.appendChild(hud);
+        perf.hud = hud;
+    }
+
+    /* =====================================================================
+       Геометрия карточки (кэш, чтобы не дёргать layout в каждом кадре)
+       ===================================================================== */
+    const geom = {
+        left: 0, top: 0, width: 0, height: 0,   // border-box карточки в координатах окна
+        cw: 0, ch: 0, bl: 0, bt: 0,             // padding-box (размер canvas) и толщина рамки
+        radius: 0,
+        mainLeft: 0, mainTop: 0, mainW: 0, mainH: 0, // область под видео
+    };
+    let geomDirty = true;
+    let rectFrame = -1;
+    let trailSizeDirty = true;
+
+    function readRects() {
+        const r = card.getBoundingClientRect();
+        geom.left = r.left;
+        geom.top = r.top;
+        geom.width = r.width;
+        geom.height = r.height;
+        const m = mainContainer.getBoundingClientRect();
+        geom.mainLeft = m.left;
+        geom.mainTop = m.top;
+        geom.mainW = m.width;
+        geom.mainH = m.height;
+    }
+
+    function readGeom() {
+        readRects();
+        geom.cw = card.clientWidth;
+        geom.ch = card.clientHeight;
+        geom.bl = card.clientLeft;
+        geom.bt = card.clientTop;
+        geom.radius = parseFloat(getComputedStyle(card).borderRadius) || 0;
+        geomDirty = false;
+        trailSizeDirty = true;
+    }
+
+    // На десктопе карточка наклоняется — её прямоугольник меняется, поэтому читаем раз в кадр.
+    // На телефоне наклона нет — хватает кэша.
+    function ensureRects() {
+        if (geomDirty) {
+            readGeom();
+            rectFrame = frameNo;
+        } else if (!isTouchLike() && rectFrame !== frameNo) {
+            readRects();
+            rectFrame = frameNo;
+        }
+    }
+
+    if ('ResizeObserver' in window) {
+        const ro = new ResizeObserver(() => { geomDirty = true; });
+        ro.observe(card);
+        ro.observe(mainContainer);
+    }
+    window.addEventListener('resize', () => { geomDirty = true; });
+    window.addEventListener('orientationchange', () => { geomDirty = true; });
+
+    /* =====================================================================
        Экран выбора при входе
        ===================================================================== */
+    const startHooks = [];
+
     choiceButtons.forEach((btn) => {
         btn.addEventListener('click', (e) => {
             e.stopPropagation();
             videoAudioFinished = false;
             hidePlayerBox();
 
-            const newSrc = btn.dataset.video;
+            // На телефонах и планшетах отдаём облегчённую версию ролика (720p/30 fps)
+            const newSrc = (isTouchLike() && btn.dataset.videoMobile) || btn.dataset.video;
             isVideoFlipped = btn.dataset.flip === 'true';
 
             if (newSrc) {
-                bgVideo.src = newSrc;
+                bgVideo.src = newSrc; // сам запускает загрузку, отдельный load() не нужен
                 bgVideo.style.transform = isVideoFlipped ? 'scaleX(-1)' : 'none';
-                bgVideo.load();
                 bgVideo.play().catch((err) => console.log('Ошибка запуска видео:', err));
             }
 
             weatherMode = btn.dataset.weather || 'snow';
+
+            started = true;
+            perf.warmup = 120;
+            startHooks.forEach((fn) => fn());
 
             entryOverlay.style.transition = 'opacity 0.5s ease';
             entryOverlay.style.opacity = '0';
@@ -97,9 +246,18 @@
 
     /* =====================================================================
        Частицы: искры за курсором, снег, дождь
+       Всё рисуется «пачками» (один path и один fill на группу), а не по одной частице.
        ===================================================================== */
-    const SNOW_COUNT = 120;
-    const RAIN_COUNT = 160;
+    const SNOW_MAX = 120;
+    const RAIN_MAX = 160;
+    const SNOW_BUCKETS = 4;
+    const RAIN_BUCKETS = 3;
+
+    // Цвет/толщина группы считаются по центру диапазона z
+    const bucketZ = (b, n) => 0.2 + ((b + 0.5) / n) * 0.8;
+    const SNOW_FILL = Array.from({ length: SNOW_BUCKETS }, (_, b) => `rgba(255, 255, 255, ${bucketZ(b, SNOW_BUCKETS) * 0.75 + 0.15})`);
+    const RAIN_STROKE = Array.from({ length: RAIN_BUCKETS }, (_, b) => `rgba(200, 225, 255, ${bucketZ(b, RAIN_BUCKETS) * 0.5 + 0.15})`);
+    const RAIN_WIDTH = Array.from({ length: RAIN_BUCKETS }, (_, b) => bucketZ(b, RAIN_BUCKETS) * 1.2 + 0.5);
 
     class Spark {
         constructor(x, y) {
@@ -123,11 +281,11 @@
         }
         reset(initial = false) {
             this.z = Math.random() * 0.8 + 0.2;
+            this.bucket = Math.min(SNOW_BUCKETS - 1, Math.floor(((this.z - 0.2) / 0.8) * SNOW_BUCKETS));
             this.x = Math.random() * canvas.width;
             this.y = initial ? Math.random() * canvas.height : -15;
             this.radius = this.z * 3.5 + 1;
             this.speedY = this.z * 1.1 + 0.3;
-            this.opacity = this.z * 0.75 + 0.15;
             this.swingAngle = Math.random() * TAU;
             this.swingSpeed = Math.random() * 0.015 + 0.005;
             this.swingRadius = this.z * 1.2;
@@ -143,12 +301,6 @@
             if (this.x > canvas.width + 15) this.x = -15;
             if (this.x < -15) this.x = canvas.width + 15;
         }
-        draw() {
-            ctx.beginPath();
-            ctx.arc(this.x, this.y, this.radius, 0, TAU);
-            ctx.fillStyle = `rgba(255, 255, 255, ${this.opacity})`;
-            ctx.fill();
-        }
     }
 
     class Raindrop {
@@ -157,12 +309,12 @@
         }
         reset(initial = false) {
             this.z = Math.random() * 0.8 + 0.2;
+            this.bucket = Math.min(RAIN_BUCKETS - 1, Math.floor(((this.z - 0.2) / 0.8) * RAIN_BUCKETS));
             this.x = Math.random() * (canvas.width + 200) - 100;
             this.y = initial ? Math.random() * canvas.height : -30;
             this.length = this.z * 18 + 10;
             this.speedY = this.z * 14 + 10;
             this.windX = -2.5;
-            this.opacity = this.z * 0.5 + 0.15;
         }
         update() {
             this.y += this.speedY;
@@ -172,57 +324,134 @@
             if (this.x > canvas.width + 100) this.x = -100;
             if (this.x < -100) this.x = canvas.width + 100;
         }
-        draw() {
-            ctx.beginPath();
-            ctx.moveTo(this.x, this.y);
-            ctx.lineTo(this.x + this.windX * 1.5, this.y + this.length);
-            ctx.strokeStyle = `rgba(200, 225, 255, ${this.opacity})`;
-            ctx.lineWidth = this.z * 1.2 + 0.5;
-            ctx.lineCap = 'round';
-            ctx.stroke();
-        }
     }
 
     function resizeCanvas() {
-        canvas.width = window.innerWidth;
-        canvas.height = window.innerHeight;
+        // Присваивание width/height очищает и пересоздаёт буфер — делаем только при реальном изменении
+        if (canvas.width !== window.innerWidth) canvas.width = window.innerWidth;
+        if (canvas.height !== window.innerHeight) canvas.height = window.innerHeight;
     }
     resizeCanvas(); // размер холста нужен ДО создания снежинок
-    window.addEventListener('resize', resizeCanvas);
+    let resizeQueued = false;
+    window.addEventListener('resize', () => {
+        if (resizeQueued) return;
+        resizeQueued = true;
+        requestAnimationFrame(() => { resizeQueued = false; resizeCanvas(); });
+    });
 
     const sparks = [];
     const weather = {
-        snow: Array.from({ length: SNOW_COUNT }, () => new Snowflake(true)),
-        rain: Array.from({ length: RAIN_COUNT }, () => new Raindrop(true)),
+        snow: Array.from({ length: SNOW_MAX }, () => new Snowflake(true)),
+        rain: Array.from({ length: RAIN_MAX }, () => new Raindrop(true)),
     };
 
-    // Все искры рисуются с одним и тем же стилем — выставляем его один раз
-    function drawSparks(color) {
-        ctx.save();
-        ctx.fillStyle = color;
-        ctx.shadowColor = color;
-        ctx.shadowBlur = 12;
-        for (const s of sparks) {
+    function drawSnow(list, n) {
+        for (let b = 0; b < SNOW_BUCKETS; b++) {
+            let any = false;
             ctx.beginPath();
-            ctx.arc(s.x, s.y, s.size, 0, TAU);
-            ctx.fill();
+            for (let i = 0; i < n; i++) {
+                const f = list[i];
+                if (f.bucket !== b) continue;
+                ctx.moveTo(f.x + f.radius, f.y);
+                ctx.arc(f.x, f.y, f.radius, 0, TAU);
+                any = true;
+            }
+            if (any) {
+                ctx.fillStyle = SNOW_FILL[b];
+                ctx.fill();
+            }
         }
-        ctx.restore();
     }
 
-    // На телефоне мышь не двигается — искры тянутся за пальцем
-    function sparkAt(x, y) {
-        sparks.push(new Spark(x, y), new Spark(x, y));
+    function drawRain(list, n) {
+        ctx.lineCap = 'round';
+        for (let b = 0; b < RAIN_BUCKETS; b++) {
+            let any = false;
+            ctx.beginPath();
+            for (let i = 0; i < n; i++) {
+                const d = list[i];
+                if (d.bucket !== b) continue;
+                ctx.moveTo(d.x, d.y);
+                ctx.lineTo(d.x + d.windX * 1.5, d.y + d.length);
+                any = true;
+            }
+            if (any) {
+                ctx.strokeStyle = RAIN_STROKE[b];
+                ctx.lineWidth = RAIN_WIDTH[b];
+                ctx.stroke();
+            }
+        }
     }
-    ['touchstart', 'touchmove'].forEach((evt) => {
-        window.addEventListener(evt, (e) => {
-            const t = e.touches[0];
-            if (t) sparkAt(t.clientX, t.clientY);
-        }, { passive: true });
-    });
+
+    // blur — настоящая тень (дорого, только десктоп, уровень 0); halo — дешёвое «свечение» вторым слоем;
+    // none — без свечения.
+    function sparkGlowMode() {
+        if (tier >= 2) return 'none';
+        if (tier === 1 || isTouchLike()) return 'halo';
+        return 'blur';
+    }
+
+    function sparksPath(scale) {
+        ctx.beginPath();
+        for (const s of sparks) {
+            const r = s.size * scale;
+            ctx.moveTo(s.x + r, s.y);
+            ctx.arc(s.x, s.y, r, 0, TAU);
+        }
+    }
+
+    // Все искры — одним path и одним fill
+    function drawSparks(color) {
+        if (sparks.length === 0) return;
+        const mode = sparkGlowMode();
+
+        ctx.fillStyle = color;
+        if (mode === 'blur') {
+            ctx.save();
+            ctx.shadowColor = color;
+            ctx.shadowBlur = 12;
+            sparksPath(1);
+            ctx.fill();
+            ctx.restore();
+            return;
+        }
+        if (mode === 'halo') {
+            ctx.globalAlpha = 0.22;
+            sparksPath(2.4);
+            ctx.fill();
+            ctx.globalAlpha = 1;
+        }
+        sparksPath(1);
+        ctx.fill();
+    }
+
+    function addSparks(x, y, count = 2) {
+        if (sparks.length >= MAX_SPARKS[tier]) return;
+        for (let i = 0; i < count; i++) sparks.push(new Spark(x, y));
+    }
+
+    // Телефон: события touchmove приходят чаще кадров — запоминаем палец и рождаем искры раз в кадр
+    const finger = { x: 0, y: 0, lastX: 0, lastY: 0, active: false, fresh: false };
+    window.addEventListener('touchstart', (e) => {
+        const t = e.touches[0];
+        if (!t) return;
+        finger.x = finger.lastX = t.clientX;
+        finger.y = finger.lastY = t.clientY;
+        finger.active = finger.fresh = true;
+    }, { passive: true });
+    window.addEventListener('touchmove', (e) => {
+        const t = e.touches[0];
+        if (!t) return;
+        finger.x = t.clientX;
+        finger.y = t.clientY;
+        finger.fresh = true;
+    }, { passive: true });
+    const endTouch = () => { finger.active = false; };
+    window.addEventListener('touchend', endTouch, { passive: true });
+    window.addEventListener('touchcancel', endTouch, { passive: true });
 
     window.addEventListener('mousemove', (e) => {
-        sparks.push(new Spark(e.clientX, e.clientY), new Spark(e.clientX, e.clientY));
+        addSparks(e.clientX, e.clientY, 2);
 
         const centerX = window.innerWidth / 2;
         const centerY = window.innerHeight / 2;
@@ -230,16 +459,36 @@
         mouseY = (e.clientY - centerY) / centerY;
     });
 
-    function animate() {
+    function spawnFingerSparks() {
+        if (!finger.active || !finger.fresh) return;
+        finger.fresh = false;
+        // 3 искры вдоль пройденного за кадр отрезка — шлейф без «дырок» при быстром движении
+        for (let i = 1; i <= 3; i++) {
+            const k = i / 3;
+            addSparks(finger.lastX + (finger.x - finger.lastX) * k, finger.lastY + (finger.y - finger.lastY) * k, 1);
+        }
+        finger.lastX = finger.x;
+        finger.lastY = finger.y;
+    }
+
+    function drawParticles() {
         ctx.clearRect(0, 0, canvas.width, canvas.height);
 
-        const particles = weather[weatherMode];
-        if (particles) {
-            for (const p of particles) {
-                p.update();
-                p.draw();
-            }
+        const scale = particleScale();
+        if (weatherMode === 'snow') {
+            const list = weather.snow;
+            const n = Math.round(SNOW_MAX * scale);
+            for (let i = 0; i < n; i++) list[i].update();
+            drawSnow(list, n);
+        } else if (weatherMode === 'rain') {
+            const list = weather.rain;
+            const n = Math.round(RAIN_MAX * scale);
+            for (let i = 0; i < n; i++) list[i].update();
+            drawRain(list, n);
         }
+
+        spawnFingerSparks();
+        if (sparks.length === 0) return;
 
         for (const s of sparks) s.update();
         drawSparks('#ffffff');
@@ -252,28 +501,23 @@
         sparks.length = alive;
 
         // Чёрные искры рисуем только внутри карточки, пока она инвертирована
-        if (sparks.length > 0 && !card.classList.contains(NORMAL_MODE)) {
-            const rect = card.getBoundingClientRect();
-            const radius = parseFloat(getComputedStyle(card).borderRadius) || 0;
-
+        if (sparks.length > 0 && !isNormal) {
+            ensureRects();
             ctx.save();
             ctx.beginPath();
-            ctx.roundRect(rect.left, rect.top, rect.width, rect.height, radius);
+            if (ctx.roundRect) ctx.roundRect(geom.left, geom.top, geom.width, geom.height, geom.radius);
+            else ctx.rect(geom.left, geom.top, geom.width, geom.height);
             ctx.clip();
             drawSparks('#000000');
             ctx.restore();
         }
-
-        requestAnimationFrame(animate);
     }
-    animate();
 
     /* =====================================================================
-       Наклон карточки за курсором
+       Наклон карточки за курсором (только мышь)
        ===================================================================== */
     const TILT_INTENSITY = 15;
     const NEAR_CARD_BUFFER = 40;
-    const coarsePointer = window.matchMedia('(pointer: coarse)');
 
     const tiltTransform = (x, y) => `perspective(1000px) rotateX(${x}deg) rotateY(${y}deg)`;
 
@@ -284,7 +528,7 @@
 
     function applyTilt(clientX, clientY) {
         if (window.innerWidth <= 1024 || coarsePointer.matches) {
-            card.style.transform = 'none';
+            if (card.style.transform !== 'none') card.style.transform = 'none';
             return;
         }
 
@@ -312,11 +556,13 @@
 
     /* =====================================================================
        Шлейф за курсором (видео сквозь маску) и волна инверсии по клику
+
+       backdrop-filter у карточки никогда не включается/выключается на лету — Safari пересоздаёт
+       его с задержкой в пару секунд. Экономия достигается тем, что canvas перерисовывается
+       только при новом кадре видео или изменении маски.
        ===================================================================== */
-    (function initTrail() {
+    const trail = (function initTrail() {
         const tCtx = trailCanvas.getContext('2d');
-        const maskCanvas = document.createElement('canvas');
-        const mCtx = maskCanvas.getContext('2d');
 
         const LINE_THICKNESS = 4;
         const TAPER_LENGTH = 18;      // сколько точек хвоста заострять
@@ -325,14 +571,30 @@
         const REWIND_EVERY = 10000;   // раз в 10 с хвост «убегает»
         const WAVE_EASING = 0.07;
 
-        let points = [];
+        const points = [];
         let isRewinding = false;
+        let maskDirty = true;   // маска изменилась
+        let videoDirty = true;  // в видео пришёл новый кадр
+        let painted = false;    // на canvas что-то нарисовано
         const wave = { active: false, x: 0, y: 0, radius: 0, targetRadius: 0 };
 
+        // Перерисовываем только когда у видео появился новый кадр (а не 60 раз в секунду при 30-fps ролике)
+        if ('requestVideoFrameCallback' in HTMLVideoElement.prototype) {
+            const onFrame = () => {
+                videoDirty = true;
+                bgVideo.requestVideoFrameCallback(onFrame);
+            };
+            bgVideo.requestVideoFrameCallback(onFrame);
+        }
+        const videoFrameAware = 'requestVideoFrameCallback' in HTMLVideoElement.prototype;
+
         function syncCanvasSize() {
-            if (trailCanvas.width !== card.clientWidth || trailCanvas.height !== card.clientHeight) {
-                trailCanvas.width = maskCanvas.width = card.clientWidth;
-                trailCanvas.height = maskCanvas.height = card.clientHeight;
+            if (!trailSizeDirty) return;
+            trailSizeDirty = false;
+            if (trailCanvas.width !== geom.cw || trailCanvas.height !== geom.ch) {
+                trailCanvas.width = geom.cw;
+                trailCanvas.height = geom.ch;
+                maskDirty = true;
             }
         }
 
@@ -340,10 +602,12 @@
         card.addEventListener('click', (e) => {
             if (e.target.closest('.buttons, a, button, .player-controls')) return;
 
+            geomDirty = true;
+            ensureRects();
             syncCanvasSize();
-            const rect = card.getBoundingClientRect();
-            wave.x = (e.clientX - rect.left) * (trailCanvas.width / rect.width);
-            wave.y = (e.clientY - rect.top) * (trailCanvas.height / rect.height);
+
+            wave.x = e.clientX - geom.left - geom.bl;
+            wave.y = e.clientY - geom.top - geom.bt;
 
             // Радиус до самого дальнего угла карточки
             const maxRadius = Math.hypot(
@@ -353,21 +617,26 @@
 
             wave.active = !wave.active;
             wave.targetRadius = wave.active ? maxRadius : 0;
+            isNormal = wave.active;
             card.classList.toggle(NORMAL_MODE, wave.active);
+
+            maskDirty = true;
         });
 
         // pointermove + getCoalescedEvents ловят все промежуточные точки при резком движении
         card.addEventListener('pointermove', (e) => {
-            syncCanvasSize();
+            // Волна уже накрыла карточку — шлейф всё равно не виден
+            if (wave.active && wave.radius === wave.targetRadius) return;
+            ensureRects();
 
-            const rect = card.getBoundingClientRect();
-            const scaleX = trailCanvas.width / rect.width;
-            const scaleY = trailCanvas.height / rect.height;
-            const events = e.getCoalescedEvents ? e.getCoalescedEvents() : [e];
+            const originX = geom.left + geom.bl;
+            const originY = geom.top + geom.bt;
+            let events = e.getCoalescedEvents ? e.getCoalescedEvents() : null;
+            if (!events || events.length === 0) events = [e];
 
             for (const ev of events) {
-                const x = (ev.clientX - rect.left) * scaleX;
-                const y = (ev.clientY - rect.top) * scaleY;
+                const x = ev.clientX - originX;
+                const y = ev.clientY - originY;
                 const last = points[points.length - 1];
 
                 if (!last || last.break || Math.hypot(x - last.x, y - last.y) >= MIN_STEP) {
@@ -375,7 +644,8 @@
                 }
             }
 
-            if (points.length > MAX_POINTS) points.shift();
+            if (points.length > MAX_POINTS) points.splice(0, points.length - MAX_POINTS);
+            maskDirty = true;
         });
 
         // Метка разрыва при выходе мыши за карточку, чтобы линии не склеивались
@@ -388,112 +658,154 @@
         }, REWIND_EVERY);
 
         function drawMask() {
-            mCtx.clearRect(0, 0, maskCanvas.width, maskCanvas.height);
-            mCtx.save();
-            mCtx.fillStyle = '#ffffff';
-            mCtx.strokeStyle = '#ffffff';
-            mCtx.lineCap = 'round';
-            mCtx.lineJoin = 'round';
+            tCtx.save();
+            tCtx.fillStyle = '#ffffff';
+            tCtx.strokeStyle = '#ffffff';
+            tCtx.lineCap = 'round';
+            tCtx.lineJoin = 'round';
 
             if (wave.radius > 0.5) {
-                mCtx.beginPath();
-                mCtx.arc(wave.x, wave.y, wave.radius, 0, TAU);
-                mCtx.fill();
+                tCtx.beginPath();
+                tCtx.arc(wave.x, wave.y, wave.radius, 0, TAU);
+                tCtx.fill();
             }
 
             // Гладкая кривая Безье по серединам отрезков — без углов
-            if (points.length > 1) {
-                const taper = Math.min(TAPER_LENGTH, points.length);
-
-                for (let i = 0; i < points.length - 1; i++) {
+            const n = points.length;
+            if (n > 1) {
+                const taper = Math.min(TAPER_LENGTH, n);
+                const segment = (i) => {
                     const p0 = points[i];
                     const p1 = points[i + 1];
-                    if (p0.break) continue;
-
                     const prev = i > 0 && !points[i - 1].break ? points[i - 1] : p0;
-                    const ratio = i < taper ? (i + 1) / taper : 1;
-                    mCtx.lineWidth = Math.max(0.5, LINE_THICKNESS * ratio);
+                    return { p0, p1, prev };
+                };
 
-                    mCtx.beginPath();
-                    mCtx.moveTo((prev.x + p0.x) / 2, (prev.y + p0.y) / 2);
-                    mCtx.quadraticCurveTo(p0.x, p0.y, (p0.x + p1.x) / 2, (p0.y + p1.y) / 2);
-                    mCtx.stroke();
+                // Заострённый хвост: у каждого отрезка своя толщина — рисуем по одному (их немного)
+                for (let i = 0; i < n - 1 && i < taper; i++) {
+                    if (points[i].break) continue;
+                    const { p0, p1, prev } = segment(i);
+                    tCtx.lineWidth = Math.max(0.5, LINE_THICKNESS * ((i + 1) / taper));
+                    tCtx.beginPath();
+                    tCtx.moveTo((prev.x + p0.x) / 2, (prev.y + p0.y) / 2);
+                    tCtx.quadraticCurveTo(p0.x, p0.y, (p0.x + p1.x) / 2, (p0.y + p1.y) / 2);
+                    tCtx.stroke();
                 }
+
+                // Остальная линия одной толщины — один path и один stroke вместо сотни
+                tCtx.lineWidth = LINE_THICKNESS;
+                tCtx.beginPath();
+                let open = false;
+                for (let i = taper; i < n - 1; i++) {
+                    if (points[i].break) { open = false; continue; }
+                    const { p0, p1, prev } = segment(i);
+                    if (!open) {
+                        tCtx.moveTo((prev.x + p0.x) / 2, (prev.y + p0.y) / 2);
+                        open = true;
+                    }
+                    tCtx.quadraticCurveTo(p0.x, p0.y, (p0.x + p1.x) / 2, (p0.y + p1.y) / 2);
+                }
+                tCtx.stroke();
             }
 
-            mCtx.restore();
+            tCtx.restore();
         }
 
         // Рисуем видео «как object-fit: cover» со сдвигом под позицию карточки
         function drawVideoThroughMask() {
-            const cardRect = card.getBoundingClientRect();
+            const vw = geom.mainW || window.innerWidth;
+            const vh = geom.mainH || window.innerHeight;
             const videoAspect = bgVideo.videoWidth / bgVideo.videoHeight;
-            const windowAspect = window.innerWidth / window.innerHeight;
+            const boxAspect = vw / vh;
             let drawW, drawH, offsetX, offsetY;
 
-            if (windowAspect > videoAspect) {
-                drawW = window.innerWidth;
-                drawH = window.innerWidth / videoAspect;
+            if (boxAspect > videoAspect) {
+                drawW = vw;
+                drawH = vw / videoAspect;
                 offsetX = 0;
-                offsetY = (window.innerHeight - drawH) / 2;
+                offsetY = (vh - drawH) / 2;
             } else {
-                drawH = window.innerHeight;
-                drawW = window.innerHeight * videoAspect;
-                offsetX = (window.innerWidth - drawW) / 2;
+                drawH = vh;
+                drawW = vh * videoAspect;
+                offsetX = (vw - drawW) / 2;
                 offsetY = 0;
             }
+
+            // Левый/верхний край canvas (padding-box карточки) в координатах области видео
+            const originX = geom.left + geom.bl - geom.mainLeft;
+            const originY = geom.top + geom.bt - geom.mainTop;
 
             tCtx.save();
             if (isVideoFlipped) {
                 tCtx.translate(trailCanvas.width, 0);
                 tCtx.scale(-1, 1);
-                const rightEdge = window.innerWidth - cardRect.right;
-                tCtx.drawImage(bgVideo, offsetX - rightEdge, offsetY - cardRect.top, drawW, drawH);
+                tCtx.drawImage(bgVideo, trailCanvas.width + originX - offsetX - drawW, offsetY - originY, drawW, drawH);
             } else {
-                tCtx.drawImage(bgVideo, offsetX - cardRect.left, offsetY - cardRect.top, drawW, drawH);
+                tCtx.drawImage(bgVideo, offsetX - originX, offsetY - originY, drawW, drawH);
             }
             tCtx.restore();
         }
 
-        function animateTrail() {
-            if (bgVideo.readyState >= 2 && trailCanvas.width > 0) {
-                tCtx.clearRect(0, 0, trailCanvas.width, trailCanvas.height);
+        function draw() {
+            if (!bgVideo.videoWidth || trailCanvas.width === 0) return;
 
-                if (Math.abs(wave.targetRadius - wave.radius) > 0.5) {
-                    wave.radius += (wave.targetRadius - wave.radius) * WAVE_EASING;
-                } else {
-                    wave.radius = wave.targetRadius;
-                }
+            tCtx.clearRect(0, 0, trailCanvas.width, trailCanvas.height);
+            drawMask();
+            tCtx.globalCompositeOperation = 'source-in';
+            drawVideoThroughMask();
+            tCtx.globalCompositeOperation = 'source-over';
 
-                if (isRewinding) {
-                    // Стираем по 6+ точек за кадр, чтобы хвост убегал быстро и плавно
-                    points.splice(0, Math.max(6, Math.ceil(points.length / 20)));
-                    if (points.length === 0) isRewinding = false;
-                }
+            painted = true;
+            maskDirty = false;
+            videoDirty = !videoFrameAware; // без rVFC считаем, что кадр всегда новый
+        }
 
-                if (points.length > 0 || wave.radius > 0.5) {
-                    drawMask();
+        return function frame() {
+            if (bgVideo.readyState < 2) return;
 
-                    tCtx.globalCompositeOperation = 'source-over';
-                    tCtx.drawImage(maskCanvas, 0, 0);
-                    tCtx.globalCompositeOperation = 'source-in';
-                    drawVideoThroughMask();
-                }
+            ensureRects();
+            syncCanvasSize();
+
+            if (Math.abs(wave.targetRadius - wave.radius) > 0.5) {
+                wave.radius += (wave.targetRadius - wave.radius) * WAVE_EASING;
+                maskDirty = true;
+            } else if (wave.radius !== wave.targetRadius) {
+                wave.radius = wave.targetRadius;
+                maskDirty = true;
             }
 
-            requestAnimationFrame(animateTrail);
-        }
-        animateTrail();
+            if (isRewinding) {
+                // Стираем по 6+ точек за кадр, чтобы хвост убегал быстро и плавно
+                points.splice(0, Math.max(6, Math.ceil(points.length / 20)));
+                if (points.length === 0) isRewinding = false;
+                maskDirty = true;
+            }
+
+            const hasContent = points.length > 0 || wave.radius > 0.5;
+            if (!hasContent) {
+                // Пустой canvas не трогаем каждый кадр — достаточно один раз стереть
+                if (painted) {
+                    tCtx.clearRect(0, 0, trailCanvas.width, trailCanvas.height);
+                    painted = false;
+                }
+                return;
+            }
+
+            if (maskDirty || videoDirty) draw();
+        };
     })();
 
     /* =====================================================================
        Глитч-анимация текста био
        ===================================================================== */
     (function initBioGlitch() {
-        const originalText = bioElement.innerText;
+        const originalText = bioElement.textContent;
+        bioElement.textContent = originalText;
+        const textNode = bioElement.firstChild; // правим один текстовый узел — без пересоздания разметки
         const chars = originalText.split('');
         const weirdChars = 'a8F$k9#Lm2@pQ7!xZ4&vN';
-        const TICK_MS = 30;
+        const TICK_MS = 45;   // было 30 мс по 0.5 символа — та же скорость, но на треть реже перерисовка
+        const STEP = 0.75;
         let timer = null;
         let isAnimating = false;
 
@@ -505,37 +817,37 @@
             let iteration = 0;
 
             timer = setInterval(() => {
-                bioElement.innerText = chars
-                    .map((ch, i) => {
-                        if (ch === ' ') return ' ';
-                        return (i < iteration) === scrambleBelow ? randomChar() : ch;
-                    })
-                    .join('');
+                let out = '';
+                for (let i = 0; i < chars.length; i++) {
+                    const ch = chars[i];
+                    out += ch === ' ' ? ' ' : ((i < iteration) === scrambleBelow ? randomChar() : ch);
+                }
+                textNode.nodeValue = out;
 
                 if (iteration >= originalText.length) {
                     clearInterval(timer);
                     onDone();
                 }
 
-                iteration += 0.5;
+                iteration += STEP;
             }, TICK_MS);
         }
 
         function decode() {
             run(false, () => {
-                bioElement.innerText = originalText;
+                textNode.nodeValue = originalText;
                 isAnimating = false;
             });
         }
 
         function playFullGlitch() {
-            if (isAnimating) return;
+            if (!started || document.hidden || isAnimating) return;
             isAnimating = true;
             clearInterval(timer);
             run(true, () => setTimeout(decode, 250));
         }
 
-        setTimeout(playFullGlitch, 500);
+        startHooks.push(() => setTimeout(playFullGlitch, 300));
         bioElement.addEventListener('mouseenter', playFullGlitch);
         setInterval(playFullGlitch, 8000);
     })();
@@ -577,7 +889,7 @@
     /* =====================================================================
        Аудио-визуализатор в стиле CAVA
        ===================================================================== */
-    (function initVisualizer() {
+    const visualizerFrame = (function initVisualizer() {
         const vCtx = visCanvas.getContext('2d');
         const GAP = 2;
         const MIN_BIN = 2;
@@ -595,10 +907,11 @@
         let isVideoConnected = false;
         let isMp3Connected = false;
 
-        // Размер холста в CSS-пикселях и плотность экрана (для чёткости на телефонах)
-        let cssW = 0;
-        let cssH = 0;
+        // Размер холста в CSS-пикселях (обновляется через ResizeObserver, без чтения layout в кадре)
+        let cssW = midDiv.clientWidth;
+        let cssH = midDiv.clientHeight;
         let dpr = 1;
+        let sizeDirty = true;
 
         // Значения, зависящие только от числа столбцов, считаем один раз, а не в каждом кадре
         let barCount = 0;
@@ -608,6 +921,18 @@
         let binFrac = null;
         let tilt = null;
         let gain = MIN_GAIN;
+
+        let lastDraw = 0;
+        let lastKey = '';
+        let settled = false; // столбики опустились и ничего не играет — перерисовывать нечего
+
+        if ('ResizeObserver' in window) {
+            new ResizeObserver(() => {
+                cssW = midDiv.clientWidth;
+                cssH = midDiv.clientHeight;
+                sizeDirty = true;
+            }).observe(midDiv);
+        }
 
         function setupBars(count) {
             barCount = count;
@@ -626,19 +951,18 @@
             }
         }
 
-        function resizeVisCanvas() {
-            const w = midDiv.clientWidth;
-            const h = midDiv.clientHeight;
+        function applySize() {
             const ratio = Math.min(window.devicePixelRatio || 1, 2);
-
-            if (w !== cssW || h !== cssH || ratio !== dpr) {
-                cssW = w;
-                cssH = h;
-                dpr = ratio;
-                visCanvas.width = Math.round(w * ratio);
-                visCanvas.height = Math.round(h * ratio);
-                vCtx.setTransform(ratio, 0, 0, ratio, 0, 0);
+            const w = Math.round(cssW * ratio);
+            const h = Math.round(cssH * ratio);
+            if (visCanvas.width !== w || visCanvas.height !== h) {
+                visCanvas.width = w;
+                visCanvas.height = h;
             }
+            dpr = ratio;
+            vCtx.setTransform(ratio, 0, 0, ratio, 0, 0);
+            sizeDirty = false;
+            lastKey = '';
         }
 
         function connectAudioSources() {
@@ -653,17 +977,22 @@
                     analyser.maxDecibels = -20;
                     analyser.connect(audioCtx.destination);
                     dataArray = new Uint8Array(analyser.frequencyBinCount);
+
+                    // источники -> gain (громкость) -> analyser -> выход
+                    masterGain = audioCtx.createGain();
+                    masterGain.connect(analyser);
+                    applyVolume();
                 }
 
                 if (audioCtx.state === 'suspended') audioCtx.resume();
 
                 // Видео и MP3-плеер подключаем независимо друг от друга
                 if (!isVideoConnected) {
-                    audioCtx.createMediaElementSource(bgVideo).connect(analyser);
+                    audioCtx.createMediaElementSource(bgVideo).connect(masterGain);
                     isVideoConnected = true;
                 }
                 if (!isMp3Connected) {
-                    audioCtx.createMediaElementSource(customAudio).connect(analyser);
+                    audioCtx.createMediaElementSource(customAudio).connect(masterGain);
                     isMp3Connected = true;
                 }
             } catch (err) {
@@ -671,40 +1000,42 @@
             }
         }
 
-        // Будим звук при любом действии и при старте любого трека/видео
+        // Будим звук при любом действии и при старте любого трека/видео.
+        // Когда всё уже подключено и контекст работает, обработчик почти ничего не делает.
+        const wake = () => {
+            if (audioCtx && audioCtx.state === 'running' && isVideoConnected && isMp3Connected) return;
+            connectAudioSources();
+        };
         ['click', 'pointerdown', 'keydown', 'touchstart'].forEach((evt) => {
-            window.addEventListener(evt, connectAudioSources, { capture: true, passive: true });
+            window.addEventListener(evt, wake, { capture: true, passive: true });
         });
         bgVideo.addEventListener('play', connectAudioSources);
         customAudio.addEventListener('play', connectAudioSources);
 
-        function drawBar(x, y, w, h) {
-            if (w >= 3 && vCtx.roundRect) {
-                vCtx.beginPath();
-                vCtx.roundRect(x, y, w, h, Math.min(2, w / 2));
-                vCtx.fill();
-            } else {
-                vCtx.fillRect(x, y, w, h);
-            }
-        }
+        return function frame(now) {
+            if (sizeDirty) applySize();
+            if (!cssW || !cssH) return;
 
-        function drawVisualizer() {
-            resizeVisCanvas();
-            vCtx.clearRect(0, 0, cssW, cssH);
+            if (VIS_INTERVAL[tier] && now - lastDraw < VIS_INTERVAL[tier]) return;
 
             // На узком экране столбики чуть шире — иначе они сливаются в штриховку
             const pitch = cssW < 400 ? 6 : 5;
             const count = Math.max(10, Math.floor((cssW + GAP) / pitch));
             if (count !== barCount) setupBars(count);
-            const barWidth = (cssW - GAP * (count - 1)) / count;
 
-            const isNormalMode = card.classList.contains(NORMAL_MODE);
-            const barColor = isNormalMode ? '#ffffff' : '#000000';
-            const glowColor = isNormalMode ? '#ffffff' : '#07b9ff';
+            const barColor = isNormal ? '#ffffff' : '#000000';
+            const glowColor = isNormal ? '#ffffff' : '#07b9ff';
+            const useGlow = tier === 0;
 
             const isVideoSound = !bgVideo.paused && !bgVideo.muted;
             const isMp3Sound = !customAudio.paused && !customAudio.muted;
             const isPlaying = analyser && dataArray && (isVideoSound || isMp3Sound);
+
+            // Тишина и все столбики уже внизу — холст не трогаем, пока не изменится цвет/размер
+            const key = `${barColor}|${cssW}|${cssH}|${dpr}|${useGlow}`;
+            if (!isPlaying && settled && key === lastKey) return;
+            lastKey = key;
+            lastDraw = now;
 
             if (isPlaying) {
                 analyser.getByteFrequencyData(dataArray);
@@ -732,12 +1063,21 @@
             }
 
             const maxBarHeight = cssH * 0.88;
+            const barWidth = (cssW - GAP * (count - 1)) / count;
+            const rounded = barWidth >= 3 && !!vCtx.roundRect;
+            let maxValue = 0;
 
-            vCtx.save();
+            vCtx.clearRect(0, 0, cssW, cssH);
             vCtx.fillStyle = barColor;
-            vCtx.shadowColor = glowColor;
-            vCtx.shadowBlur = 6;
+            if (useGlow) {
+                vCtx.shadowColor = glowColor;
+                vCtx.shadowBlur = 6;
+            } else {
+                vCtx.shadowBlur = 0;
+            }
 
+            // Все столбики — одним path и одним fill (тень считается один раз, а не на каждый столбик)
+            vCtx.beginPath();
             for (let i = 0; i < count; i++) {
                 const prev = rawValues[Math.max(0, i - 1)];
                 const next = rawValues[Math.min(count - 1, i + 1)];
@@ -745,252 +1085,255 @@
 
                 // Быстро растём, медленно падаем
                 smoothBars[i] += (target - smoothBars[i]) * (target > smoothBars[i] ? 0.6 : 0.18);
+                if (smoothBars[i] > maxValue) maxValue = smoothBars[i];
 
                 const barHeight = Math.max(2, Math.min(1, smoothBars[i]) * maxBarHeight);
-                drawBar(i * (barWidth + GAP), cssH - barHeight, barWidth, barHeight);
+                const x = i * (barWidth + GAP);
+                const y = cssH - barHeight;
+                if (rounded) vCtx.roundRect(x, y, barWidth, barHeight, Math.min(2, barWidth / 2));
+                else vCtx.rect(x, y, barWidth, barHeight);
             }
+            vCtx.fill();
 
-            vCtx.restore();
-            requestAnimationFrame(drawVisualizer);
-        }
-        drawVisualizer();
+            settled = !isPlaying && maxValue < 0.003;
+        };
     })();
 
-/* =====================================================================
-   MP3-плеер и источник звука (видео / музыка)
-   ===================================================================== */
-let currentTrackIndex = 0;
-let isTrackRepeat = false;
-let autoSwitchDone = false; // автопереход на музыку после 1-го круга видео — только один раз
+    /* =====================================================================
+       Главный цикл: один requestAnimationFrame вместо трёх
+       ===================================================================== */
+    let prevTs = 0;
+    function mainLoop(now) {
+        requestAnimationFrame(mainLoop);
+        if (!started) { prevTs = now; return; }
 
-function formatTime(sec) {
-    if (isNaN(sec)) return '0:00';
-    const m = Math.floor(sec / 60);
-    const s = Math.floor(sec % 60).toString().padStart(2, '0');
-    return `${m}:${s}`;
-}
+        frameNo++;
+        monitorFrame(now - prevTs);
+        prevTs = now;
 
-function loadTrack(index, autoPlay = true) {
-    if (playlist.length === 0) return;
-    currentTrackIndex = (index + playlist.length) % playlist.length;
-    const track = playlist[currentTrackIndex];
-
-    customAudio.src = track.src;
-    trackTitle.textContent = track.title;
-    trackProgress.value = 0;
-    trackTime.textContent = '0:00 / 0:00';
-
-    if (autoPlay) {
-        customAudio.play()
-            .then(() => { playIcon.src = ICONS.pause; })
-            .catch(() => {});
+        drawParticles();
+        trail();
+        visualizerFrame(now);
     }
-}
+    requestAnimationFrame(mainLoop);
 
-function showPlayerBox() {
-    playerBox.classList.add('visible');
-    card.classList.add('has-player');
+    /* =====================================================================
+       MP3-плеер и источник звука (видео / музыка)
+       ===================================================================== */
+    let currentTrackIndex = 0;
+    let isTrackRepeat = false;
+    let autoSwitchDone = false; // автопереход на музыку после 1-го круга видео — только один раз
 
-    if (customAudio.getAttribute('src')) {
-        // трек уже загружался раньше — продолжаем с того же места
-        customAudio.play()
-            .then(() => { playIcon.src = ICONS.pause; })
-            .catch(() => {});
-    } else {
-        loadTrack(currentTrackIndex, true);
-    }
-}
-
-function hidePlayerBox() {
-    playerBox.classList.remove('visible');
-    card.classList.remove('has-player');
-
-    customAudio.pause();
-    playIcon.src = ICONS.play;
-}
-
-/* ---------- состояние громкости ----------
-   Флаг videoAudioFinished теперь означает «включена музыка»
-   (true — управляем музыкой, false — управляем звуком видео). */
-function updateVolumeIcon() {
-    const isMuted = videoAudioFinished ? customAudio.muted : bgVideo.muted;
-    const volume = videoAudioFinished ? customAudio.volume || 0 : bgVideo.volume;
-    const showMute = isMuted || volume === 0;
-
-    muteIcon.src = showMute ? ICONS.mute : ICONS.volume;
-    muteIcon.alt = showMute ? 'Mute' : 'Vol';
-}
-
-function syncSlider() {
-    const source = videoAudioFinished ? customAudio : bgVideo;
-    volumeSlider.value = source.muted ? 0 : source.volume;
-}
-
-function updateSourceButton() {
-    const text = videoAudioFinished ? 'Переключить на звук видео' : 'Переключить на музыку';
-    toMusicBtn.title = text;
-    toMusicBtn.setAttribute('aria-label', text);
-}
-
-// on = true — музыка, on = false — звук видео
-function setMusicMode(on) {
-    if (on === videoAudioFinished) return;
-    videoAudioFinished = on;
-
-    if (on) {
-        // громкость и mute переносим на музыку, звук видео глушим
-        customAudio.volume = bgVideo.volume;
-        customAudio.muted = bgVideo.muted;
-        bgVideo.muted = true;
-        showPlayerBox();
-    } else {
-        // обратно: музыка на паузу, звук видео возвращаем с теми же настройками
-        bgVideo.volume = customAudio.volume;
-        bgVideo.muted = customAudio.muted;
-        hidePlayerBox();
+    function formatTime(sec) {
+        if (isNaN(sec)) return '0:00';
+        const m = Math.floor(sec / 60);
+        const s = Math.floor(sec % 60).toString().padStart(2, '0');
+        return `${m}:${s}`;
     }
 
-    syncSlider();
-    updateVolumeIcon();
-    updateSourceButton();
-}
+    function loadTrack(index, autoPlay = true) {
+        if (playlist.length === 0) return;
+        currentTrackIndex = (index + playlist.length) % playlist.length;
+        const track = playlist[currentTrackIndex];
 
-// После 1-го круга видео звук само переходит на музыку (один раз).
-// Дальше источник меняется только кнопкой.
-bgVideo.loop = false;
-bgVideo.addEventListener('ended', () => {
-    if (!autoSwitchDone) {
-        autoSwitchDone = true;
-        setMusicMode(true);
-    }
-    bgVideo.currentTime = 0;
-    bgVideo.play();
-});
+        customAudio.src = track.src;
+        trackTitle.textContent = track.title;
+        trackProgress.value = 0;
+        trackTime.textContent = '0:00 / 0:00';
 
-/* =====================================================================
-   Громкость
-   ===================================================================== */
-(function initVolume() {
-    const savedVol = store.get('siteVolume');
-    const savedMute = store.get('siteMuted') === 'true';
-
-    const initialVol = savedVol !== null ? parseFloat(savedVol) : 0.5;
-    let lastVolume = savedVol !== null && parseFloat(savedVol) > 0 ? parseFloat(savedVol) : 0.5;
-
-    bgVideo.volume = initialVol;
-    bgVideo.muted = savedMute || initialVol === 0;
-    syncSlider();
-    updateVolumeIcon();
-    updateSourceButton();
-
-    volumeSlider.addEventListener('input', (e) => {
-        const val = parseFloat(e.target.value);
-        const isZero = val === 0;
-
-        if (val > 0) {
-            lastVolume = val;
-            store.set('siteVolume', val);
+        if (autoPlay) {
+            customAudio.play()
+                .then(() => { playIcon.src = ICONS.pause; })
+                .catch(() => {});
         }
-        store.set('siteMuted', isZero);
+    }
 
-        if (!videoAudioFinished) {
-            bgVideo.volume = val;
-            bgVideo.muted = isZero;
+    function showPlayerBox() {
+        playerBox.classList.add('visible');
+        card.classList.add('has-player');
+
+        if (customAudio.getAttribute('src')) {
+            // трек уже загружался раньше — продолжаем с того же места
+            customAudio.play()
+                .then(() => { playIcon.src = ICONS.pause; })
+                .catch(() => {});
         } else {
-            bgVideo.muted = true; // в режиме музыки видео всегда без звука
+            loadTrack(currentTrackIndex, true);
         }
+    }
 
-        customAudio.volume = val;
-        customAudio.muted = isZero;
+    function hidePlayerBox() {
+        playerBox.classList.remove('visible');
+        card.classList.remove('has-player');
+
+        customAudio.pause();
+        playIcon.src = ICONS.play;
+    }
+
+    /* ---------- состояние громкости ----------
+       Флаг videoAudioFinished означает «включена музыка» (звук видео при этом всегда выключен). */
+    function applyVolume() {
+        const level = isMuted ? 0 : volume;
+        if (masterGain) {
+            masterGain.gain.value = level;
+            bgVideo.volume = 1;
+            customAudio.volume = 1;
+            bgVideo.muted = videoAudioFinished;
+            customAudio.muted = false;
+        } else {
+            bgVideo.volume = level;
+            customAudio.volume = level;
+            bgVideo.muted = videoAudioFinished || level === 0;
+            customAudio.muted = level === 0;
+        }
+    }
+
+    function updateVolumeIcon() {
+        const showMute = isMuted || volume === 0;
+
+        muteIcon.src = showMute ? ICONS.mute : ICONS.volume;
+        muteIcon.alt = showMute ? 'Mute' : 'Vol';
+    }
+
+    function syncSlider() {
+        volumeSlider.value = isMuted ? 0 : volume;
+    }
+
+    function updateSourceButton() {
+        const text = videoAudioFinished ? 'Переключить на звук видео' : 'Переключить на музыку';
+        toMusicBtn.title = text;
+        toMusicBtn.setAttribute('aria-label', text);
+    }
+
+    // on = true — музыка, on = false — звук видео
+    function setMusicMode(on) {
+        if (on === videoAudioFinished) return;
+        videoAudioFinished = on;
+
+        applyVolume();
+        if (on) showPlayerBox();
+        else hidePlayerBox();
+
+        syncSlider();
         updateVolumeIcon();
+        updateSourceButton();
+    }
+
+    // Видео крутится штатным loop (плавнее, чем ручной перезапуск по 'ended').
+    // После 1-го круга звук сам переходит на музыку (один раз): круг определяем по скачку currentTime назад.
+    // Дальше источник меняется только кнопкой.
+    bgVideo.loop = true;
+    let lastVideoTime = 0;
+    bgVideo.addEventListener('loadstart', () => { lastVideoTime = 0; });
+    bgVideo.addEventListener('timeupdate', () => {
+        const t = bgVideo.currentTime;
+        if (!autoSwitchDone && t + 0.5 < lastVideoTime) {
+            autoSwitchDone = true;
+            setMusicMode(true);
+        }
+        lastVideoTime = t;
     });
 
-    muteBtn.addEventListener('click', () => {
+    /* =====================================================================
+       Громкость
+       ===================================================================== */
+    (function initVolume() {
+        const savedVol = store.get('siteVolume');
+        const savedVolume = savedVol !== null ? parseFloat(savedVol) : 0.5;
+
+        volume = savedVolume > 0 ? savedVolume : 0.5;
+        isMuted = store.get('siteMuted') === 'true' || savedVolume === 0;
+
+        applyVolume();
+        syncSlider();
+        updateVolumeIcon();
+        updateSourceButton();
+
+        volumeSlider.addEventListener('input', (e) => {
+            const val = parseFloat(e.target.value);
+
+            if (val > 0) {
+                volume = val;
+                store.set('siteVolume', val);
+            }
+            isMuted = val === 0;
+            store.set('siteMuted', isMuted);
+
+            applyVolume();
+            updateVolumeIcon();
+        });
+
+        muteBtn.addEventListener('click', () => {
             // На телефоне нажатие на иконку открывает/закрывает ползунок (mute — перетаскиванием в 0)
             if (mobileQuery.matches) {
                 volumeControl.classList.toggle('open');
                 return;
             }
 
-        const currentlyMuted = videoAudioFinished ? customAudio.muted : bgVideo.muted;
+            isMuted = !isMuted;
+            store.set('siteMuted', isMuted);
+            if (!isMuted) store.set('siteVolume', volume);
 
-        if (currentlyMuted) {
-            const targetVol = lastVolume || 0.5;
-            volumeSlider.value = targetVol;
-            store.set('siteVolume', targetVol);
-            store.set('siteMuted', false);
+            applyVolume();
+            syncSlider();
+            updateVolumeIcon();
+        });
+    })();
 
-            if (!videoAudioFinished) {
-                bgVideo.muted = false;
-                bgVideo.volume = targetVol;
-            }
-            customAudio.muted = false;
-            customAudio.volume = targetVol;
-        } else {
-            volumeSlider.value = 0;
-            store.set('siteMuted', true);
-
-            bgVideo.muted = true;
-            customAudio.muted = true;
-        }
-        updateVolumeIcon();
-    });
-})();
-
-// Нажатие в любом месте вне громкости закрывает выехавший ползунок
+    // Нажатие в любом месте вне громкости закрывает выехавший ползунок
     document.addEventListener('click', (e) => {
         if (!e.target.closest('.volume-control')) volumeControl.classList.remove('open');
     }, true);
 
     /* =====================================================================
-   Кнопки и прогресс MP3-плеера
-   ===================================================================== */
-// Клик по плееру не должен запускать волну инверсии
-playerBox.addEventListener('click', (e) => e.stopPropagation());
+       Кнопки и прогресс MP3-плеера
+       ===================================================================== */
+    // Клик по плееру не должен запускать волну инверсии
+    playerBox.addEventListener('click', (e) => e.stopPropagation());
 
-// Переключатель источника звука: видео <-> музыка
-toMusicBtn.addEventListener('click', () => {
-    autoSwitchDone = true; // ручной выбор важнее автоперехода после 1-го круга
-    setMusicMode(!videoAudioFinished);
-});
+    // Переключатель источника звука: видео <-> музыка
+    toMusicBtn.addEventListener('click', () => {
+        autoSwitchDone = true; // ручной выбор важнее автоперехода после 1-го круга
+        setMusicMode(!videoAudioFinished);
+    });
 
-playPauseBtn.addEventListener('click', () => {
-    if (customAudio.paused) {
-        customAudio.play();
-        playIcon.src = ICONS.pause;
-    } else {
-        customAudio.pause();
-        playIcon.src = ICONS.play;
-    }
-});
+    playPauseBtn.addEventListener('click', () => {
+        if (customAudio.paused) {
+            customAudio.play();
+            playIcon.src = ICONS.pause;
+        } else {
+            customAudio.pause();
+            playIcon.src = ICONS.play;
+        }
+    });
 
-prevTrackBtn.addEventListener('click', () => loadTrack(currentTrackIndex - 1, true));
-nextTrackBtn.addEventListener('click', () => loadTrack(currentTrackIndex + 1, true));
+    prevTrackBtn.addEventListener('click', () => loadTrack(currentTrackIndex - 1, true));
+    nextTrackBtn.addEventListener('click', () => loadTrack(currentTrackIndex + 1, true));
 
-repeatTrackBtn.addEventListener('click', () => {
-    isTrackRepeat = !isTrackRepeat;
-    repeatTrackBtn.classList.toggle('active', isTrackRepeat);
-});
+    repeatTrackBtn.addEventListener('click', () => {
+        isTrackRepeat = !isTrackRepeat;
+        repeatTrackBtn.classList.toggle('active', isTrackRepeat);
+    });
 
-customAudio.addEventListener('ended', () => {
-    if (isTrackRepeat) {
-        customAudio.currentTime = 0;
-        customAudio.play();
-    } else {
-        loadTrack(currentTrackIndex + 1, true);
-    }
-});
+    customAudio.addEventListener('ended', () => {
+        if (isTrackRepeat) {
+            customAudio.currentTime = 0;
+            customAudio.play();
+        } else {
+            loadTrack(currentTrackIndex + 1, true);
+        }
+    });
 
-customAudio.addEventListener('timeupdate', () => {
-    if (customAudio.duration) {
-        trackProgress.value = (customAudio.currentTime / customAudio.duration) * 100;
-        trackTime.textContent = `${formatTime(customAudio.currentTime)} / ${formatTime(customAudio.duration)}`;
-    }
-});
+    customAudio.addEventListener('timeupdate', () => {
+        if (customAudio.duration) {
+            trackProgress.value = (customAudio.currentTime / customAudio.duration) * 100;
+            trackTime.textContent = `${formatTime(customAudio.currentTime)} / ${formatTime(customAudio.duration)}`;
+        }
+    });
 
-trackProgress.addEventListener('input', (e) => {
-    if (customAudio.duration) {
-        customAudio.currentTime = (e.target.value / 100) * customAudio.duration;
-    }
-});
+    trackProgress.addEventListener('input', (e) => {
+        if (customAudio.duration) {
+            customAudio.currentTime = (e.target.value / 100) * customAudio.duration;
+        }
+    });
 })();

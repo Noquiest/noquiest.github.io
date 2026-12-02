@@ -8,6 +8,7 @@ body {
     margin: 0;
     padding: 0;
     overflow: hidden;
+    overscroll-behavior: none; /* без «резинки» и сворачивания адресной строки от случайных свайпов */
     background-color: black;
 }
 
@@ -17,6 +18,9 @@ html {
 }
 
 body {
+    -webkit-user-select: none;
+    user-select: none;
+    -webkit-touch-callout: none; /* без меню/выделения при долгом нажатии на карточку */
     font-family: Arial, sans-serif;
     display: grid;
     place-items: center;
@@ -43,6 +47,8 @@ input[type="range"] {
 }
 
 .sub-5-div {
+    --card-r: 75px;
+    --card-b: 5px;
     position: relative;
     z-index: 2;
     background-color: rgba(0, 0, 0, 0.25);
@@ -57,9 +63,9 @@ input[type="range"] {
     max-width: 50rem;
     width: 90%;
     min-height: 25rem;
-    overflow: hidden; /* обрезает видео и шлейф строго по углам карточки */
-    border: 5px solid #cac8c8;
-    border-radius: 75px;
+    overflow: hidden;
+    border: var(--card-b) solid #cac8c8;
+    border-radius: var(--card-r);
     box-shadow:
         0 0 10px #999999,
         0 0 25px #919191;
@@ -77,6 +83,7 @@ input[type="range"] {
     flex-basis: 100%;
     margin-bottom: 2rem;
     overflow: hidden;
+    contain: layout paint style; /* перерисовка canvas не трогает остальную карточку */
     border: 3px dotted rgba(0, 47, 90, 0.8);
     border-radius: 30px;
     transition:
@@ -124,7 +131,7 @@ input[type="range"] {
     width: 100%;
     height: 100%;
     z-index: -1;
-    border-radius: inherit;
+    border-radius: calc(var(--card-r) - var(--card-b));
     pointer-events: none;
 }
 
@@ -220,8 +227,14 @@ input[type="range"] {
     align-items: center;
     justify-content: center;
     background: transparent;
-    transition: transform 0.3s ease, filter 0.3s ease;
-    filter: drop-shadow(0 0 0 rgba(255, 255, 255, 0));
+    transition: transform 0.3s ease;
+}
+
+@media (hover: hover) {
+    .icon-btn {
+        transition: transform 0.3s ease, filter 0.3s ease;
+        filter: drop-shadow(0 0 0 rgba(255, 255, 255, 0));
+    }
 }
 
 .icon-btn img {
@@ -240,6 +253,7 @@ input[type="range"] {
     height: 100%;
     pointer-events: none;
     z-index: 9999;
+    contain: strict;
 }
 
 /* ----------------------- VOLUME CONTROL ----------------------- */
@@ -611,8 +625,8 @@ input[type="range"] {
         max-height: calc(100dvh - 2rem);
         padding: 3.4rem 1.25rem 1.25rem;
         box-sizing: border-box;
-        border-width: 4px;
-        border-radius: 48px;
+        --card-r: 48px;
+        --card-b: 4px;
         transform: none !important;
         touch-action: none; /* шлейф за пальцем получает непрерывные pointermove */
 
@@ -661,18 +675,24 @@ input[type="range"] {
         margin: -10px; /* увеличиваем область нажатия, не сдвигая иконку */
     }
 
+    /* Ползунок всегда занимает место и только показывается/прячется через visibility —
+       без анимации ширины и прозрачности: пока она идёт, Safari теряет backdrop-filter карточки. */
     #volume-slider {
-        width: 0;
-        opacity: 0;
+        width: 90px;
+        visibility: hidden;
         pointer-events: none;
         padding: 12px 0;
         background-clip: content-box;
         touch-action: none;
+        transition: none;
+    }
+
+    #volume-slider::-webkit-slider-thumb {
+        transition: none;
     }
 
     .volume-control.open #volume-slider {
-        width: 90px;
-        opacity: 1;
+        visibility: visible;
         pointer-events: auto;
     }
 
@@ -822,8 +842,8 @@ input[type="range"] {
         max-height: calc(100vh - 1rem);
         max-height: calc(100dvh - 1rem);
         padding: 1rem 1.25rem;
-        border-width: 4px;
-        border-radius: 36px;
+        --card-r: 36px;
+        --card-b: 4px;
         box-sizing: border-box;
 
         display: grid;
@@ -941,4 +961,39 @@ input[type="range"] {
         flex-direction: column;
         width: 80vw;
     }
+}
+
+
+/* ----------------------- PERFORMANCE ----------------------- */
+
+/* Сенсорные экраны: без overflow:hidden + border-radius на слое с анимированными canvas
+   (на iOS это включает дорогую маску скругления в каждом кадре). Контент карточки
+   и так не выходит за её границы, а canvas шлейфа скруглён сам. */
+@media (pointer: coarse), (max-width: 800px) {
+    .sub-5-div {
+        overflow: visible;
+    }
+}
+
+/* Уровень 1: без размытия фона за карточкой, проще свечение текста */
+:root[data-tier="1"] .sub-5-div {
+    -webkit-backdrop-filter: invert(1);
+    backdrop-filter: invert(1);
+}
+
+:root[data-tier="1"] .text-block h1,
+:root[data-tier="1"] .text-block p {
+    text-shadow: 0 0 8px #07b9ff;
+}
+
+:root[data-tier="1"] .sub-5-div.normal-mode .text-block h1,
+:root[data-tier="1"] .sub-5-div.normal-mode .text-block p {
+    text-shadow: 0 0 8px #ffffff;
+}
+
+/* Уровень 2: вместо живой инверсии видео — плоская светлая заливка */
+:root[data-tier="2"] .sub-5-div {
+    -webkit-backdrop-filter: none;
+    backdrop-filter: none;
+    background-color: rgba(205, 205, 205, 0.82);
 }
