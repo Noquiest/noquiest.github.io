@@ -997,3 +997,11 @@ input[type="range"] {
     backdrop-filter: none;
     background-color: rgba(205, 205, 205, 0.82);
 }
+
+/* Телефоны: инверсию и размытие фона рисует canvas карточки (см. script.js), а не backdrop-filter —
+   Safari теряет его при перерисовках внутри карточки и восстанавливает с задержкой. */
+:root[data-inv="canvas"][data-tier] .sub-5-div {
+    -webkit-backdrop-filter: none;
+    backdrop-filter: none;
+    background-color: transparent;
+}

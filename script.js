@@ -557,12 +557,25 @@
     /* =====================================================================
        Шлейф за курсором (видео сквозь маску) и волна инверсии по клику
 
-       backdrop-filter у карточки никогда не включается/выключается на лету — Safari пересоздаёт
-       его с задержкой в пару секунд. Экономия достигается тем, что canvas перерисовывается
-       только при новом кадре видео или изменении маски.
+       backdrop-filter никогда не включается/выключается на лету (Safari пересоздаёт его с задержкой).
+       Canvas перерисовывается только при новом кадре видео или изменении маски.
        ===================================================================== */
     const trail = (function initTrail() {
         const tCtx = trailCanvas.getContext('2d');
+
+        // На телефонах Safari нестабильно держит backdrop-filter над живым видео: эффект пропадает
+        // при любой перерисовке внутри карточки и возвращается с задержкой. Поэтому там инверсию
+        // с размытием рисуем сами в canvas, а backdrop-filter отключаем (см. data-inv в CSS).
+        const canvasInvert = isTouchLike();
+        root.dataset.inv = canvasInvert ? 'canvas' : 'css';
+
+        const layer = document.createElement('canvas');   // «нормальное» видео сквозь маску
+        const lCtx = layer.getContext('2d');
+        const blurA = document.createElement('canvas');   // две маленькие копии видео = дешёвое размытие
+        const blurB = document.createElement('canvas');
+        const bACtx = blurA.getContext('2d');
+        const bBCtx = blurB.getContext('2d');
+        let ratio = 1;
 
         const LINE_THICKNESS = 4;
         const TAPER_LENGTH = 18;      // сколько точек хвоста заострять
@@ -570,32 +583,49 @@
         const MIN_STEP = 2;           // минимальный сдвиг мыши для новой точки, px
         const REWIND_EVERY = 10000;   // раз в 10 с хвост «убегает»
         const WAVE_EASING = 0.07;
+        const TINT = 'rgba(0, 0, 0, 0.25)'; // тот же полупрозрачный фон, что у карточки
 
         const points = [];
         let isRewinding = false;
         let maskDirty = true;   // маска изменилась
         let videoDirty = true;  // в видео пришёл новый кадр
-        let painted = false;    // на canvas что-то нарисовано
+        let painted = false;    // (режим css) на canvas что-то нарисовано
         const wave = { active: false, x: 0, y: 0, radius: 0, targetRadius: 0 };
 
         // Перерисовываем только когда у видео появился новый кадр (а не 60 раз в секунду при 30-fps ролике)
-        if ('requestVideoFrameCallback' in HTMLVideoElement.prototype) {
+        const videoFrameAware = 'requestVideoFrameCallback' in HTMLVideoElement.prototype;
+        if (videoFrameAware) {
             const onFrame = () => {
                 videoDirty = true;
                 bgVideo.requestVideoFrameCallback(onFrame);
             };
             bgVideo.requestVideoFrameCallback(onFrame);
         }
-        const videoFrameAware = 'requestVideoFrameCallback' in HTMLVideoElement.prototype;
 
         function syncCanvasSize() {
             if (!trailSizeDirty) return;
             trailSizeDirty = false;
-            if (trailCanvas.width !== geom.cw || trailCanvas.height !== geom.ch) {
-                trailCanvas.width = geom.cw;
-                trailCanvas.height = geom.ch;
-                maskDirty = true;
+
+            const r = canvasInvert ? Math.min(window.devicePixelRatio || 1, 2) : 1;
+            const w = Math.round(geom.cw * r);
+            const h = Math.round(geom.ch * r);
+            if (trailCanvas.width === w && trailCanvas.height === h && r === ratio) return;
+
+            ratio = r;
+            trailCanvas.width = w;
+            trailCanvas.height = h;
+            tCtx.setTransform(r, 0, 0, r, 0, 0); // дальше рисуем в CSS-пикселях
+
+            if (canvasInvert) {
+                layer.width = w;
+                layer.height = h;
+                lCtx.setTransform(r, 0, 0, r, 0, 0);
+                blurA.width = Math.max(8, Math.round(geom.cw / 3));
+                blurA.height = Math.max(8, Math.round(geom.ch / 3));
+                blurB.width = Math.max(4, Math.round(geom.cw / 9));
+                blurB.height = Math.max(4, Math.round(geom.ch / 9));
             }
+            maskDirty = true;
         }
 
         // Клик по карточке (кроме кнопок и ссылок) -> волна инверсии
@@ -611,15 +641,14 @@
 
             // Радиус до самого дальнего угла карточки
             const maxRadius = Math.hypot(
-                Math.max(wave.x, trailCanvas.width - wave.x),
-                Math.max(wave.y, trailCanvas.height - wave.y)
+                Math.max(wave.x, geom.cw - wave.x),
+                Math.max(wave.y, geom.ch - wave.y)
             ) + 10;
 
             wave.active = !wave.active;
             wave.targetRadius = wave.active ? maxRadius : 0;
             isNormal = wave.active;
             card.classList.toggle(NORMAL_MODE, wave.active);
-
             maskDirty = true;
         });
 
@@ -657,17 +686,17 @@
             if (points.length > 0) isRewinding = true;
         }, REWIND_EVERY);
 
-        function drawMask() {
-            tCtx.save();
-            tCtx.fillStyle = '#ffffff';
-            tCtx.strokeStyle = '#ffffff';
-            tCtx.lineCap = 'round';
-            tCtx.lineJoin = 'round';
+        function drawMask(c) {
+            c.save();
+            c.fillStyle = '#ffffff';
+            c.strokeStyle = '#ffffff';
+            c.lineCap = 'round';
+            c.lineJoin = 'round';
 
             if (wave.radius > 0.5) {
-                tCtx.beginPath();
-                tCtx.arc(wave.x, wave.y, wave.radius, 0, TAU);
-                tCtx.fill();
+                c.beginPath();
+                c.arc(wave.x, wave.y, wave.radius, 0, TAU);
+                c.fill();
             }
 
             // Гладкая кривая Безье по серединам отрезков — без углов
@@ -685,75 +714,138 @@
                 for (let i = 0; i < n - 1 && i < taper; i++) {
                     if (points[i].break) continue;
                     const { p0, p1, prev } = segment(i);
-                    tCtx.lineWidth = Math.max(0.5, LINE_THICKNESS * ((i + 1) / taper));
-                    tCtx.beginPath();
-                    tCtx.moveTo((prev.x + p0.x) / 2, (prev.y + p0.y) / 2);
-                    tCtx.quadraticCurveTo(p0.x, p0.y, (p0.x + p1.x) / 2, (p0.y + p1.y) / 2);
-                    tCtx.stroke();
+                    c.lineWidth = Math.max(0.5, LINE_THICKNESS * ((i + 1) / taper));
+                    c.beginPath();
+                    c.moveTo((prev.x + p0.x) / 2, (prev.y + p0.y) / 2);
+                    c.quadraticCurveTo(p0.x, p0.y, (p0.x + p1.x) / 2, (p0.y + p1.y) / 2);
+                    c.stroke();
                 }
 
                 // Остальная линия одной толщины — один path и один stroke вместо сотни
-                tCtx.lineWidth = LINE_THICKNESS;
-                tCtx.beginPath();
+                c.lineWidth = LINE_THICKNESS;
+                c.beginPath();
                 let open = false;
                 for (let i = taper; i < n - 1; i++) {
                     if (points[i].break) { open = false; continue; }
                     const { p0, p1, prev } = segment(i);
                     if (!open) {
-                        tCtx.moveTo((prev.x + p0.x) / 2, (prev.y + p0.y) / 2);
+                        c.moveTo((prev.x + p0.x) / 2, (prev.y + p0.y) / 2);
                         open = true;
                     }
-                    tCtx.quadraticCurveTo(p0.x, p0.y, (p0.x + p1.x) / 2, (p0.y + p1.y) / 2);
+                    c.quadraticCurveTo(p0.x, p0.y, (p0.x + p1.x) / 2, (p0.y + p1.y) / 2);
                 }
-                tCtx.stroke();
+                c.stroke();
             }
 
-            tCtx.restore();
+            c.restore();
         }
 
-        // Рисуем видео «как object-fit: cover» со сдвигом под позицию карточки
-        function drawVideoThroughMask() {
+        // Где видео (как object-fit: cover) лежит в координатах canvas карточки, CSS-пиксели
+        function coverRect() {
             const vw = geom.mainW || window.innerWidth;
             const vh = geom.mainH || window.innerHeight;
             const videoAspect = bgVideo.videoWidth / bgVideo.videoHeight;
-            const boxAspect = vw / vh;
-            let drawW, drawH, offsetX, offsetY;
+            let w, h, x, y;
 
-            if (boxAspect > videoAspect) {
-                drawW = vw;
-                drawH = vw / videoAspect;
-                offsetX = 0;
-                offsetY = (vh - drawH) / 2;
+            if (vw / vh > videoAspect) {
+                w = vw;
+                h = vw / videoAspect;
+                x = 0;
+                y = (vh - h) / 2;
             } else {
-                drawH = vh;
-                drawW = vh * videoAspect;
-                offsetX = (vw - drawW) / 2;
-                offsetY = 0;
+                h = vh;
+                w = vh * videoAspect;
+                x = (vw - w) / 2;
+                y = 0;
             }
 
-            // Левый/верхний край canvas (padding-box карточки) в координатах области видео
-            const originX = geom.left + geom.bl - geom.mainLeft;
-            const originY = geom.top + geom.bt - geom.mainTop;
+            // сдвиг на положение canvas (padding-box карточки) внутри области видео
+            return {
+                x: x - (geom.left + geom.bl - geom.mainLeft),
+                y: y - (geom.top + geom.bt - geom.mainTop),
+                w,
+                h,
+            };
+        }
 
-            tCtx.save();
+        // width — ширина целевого холста в тех же единицах, что и rect (нужна для зеркала)
+        function drawVideo(c, rect, width) {
             if (isVideoFlipped) {
-                tCtx.translate(trailCanvas.width, 0);
-                tCtx.scale(-1, 1);
-                tCtx.drawImage(bgVideo, trailCanvas.width + originX - offsetX - drawW, offsetY - originY, drawW, drawH);
+                c.save();
+                c.translate(width, 0);
+                c.scale(-1, 1);
+                c.drawImage(bgVideo, width - rect.x - rect.w, rect.y, rect.w, rect.h);
+                c.restore();
             } else {
-                tCtx.drawImage(bgVideo, offsetX - originX, offsetY - originY, drawW, drawH);
+                c.drawImage(bgVideo, rect.x, rect.y, rect.w, rect.h);
             }
-            tCtx.restore();
+        }
+
+        // Фон карточки в режиме canvas: видео -> размытие -> инверсия -> лёгкое затемнение
+        function drawInvertedBackdrop(rect) {
+            const w = geom.cw;
+            const h = geom.ch;
+
+            if (tier >= 2) {
+                tCtx.fillStyle = '#c8c8c8'; // минимум: плоская светлая заливка
+                tCtx.fillRect(0, 0, w, h);
+                return;
+            }
+
+            if (tier === 0) {
+                // Видео -> 1/3 -> 1/9 -> растягиваем обратно с интерполяцией: это и есть размытие
+                const k = blurA.width / w;
+                drawVideo(bACtx, { x: rect.x * k, y: rect.y * k, w: rect.w * k, h: rect.h * k }, blurA.width);
+                bBCtx.drawImage(blurA, 0, 0, blurB.width, blurB.height);
+                tCtx.imageSmoothingEnabled = true;
+                tCtx.imageSmoothingQuality = 'high';
+                tCtx.drawImage(blurB, 0, 0, w, h);
+            } else {
+                drawVideo(tCtx, rect, w); // уровень 1: без размытия
+            }
+
+            // белый в режиме difference = инверсия цвета
+            tCtx.globalCompositeOperation = 'difference';
+            tCtx.fillStyle = '#ffffff';
+            tCtx.fillRect(0, 0, w, h);
+            tCtx.globalCompositeOperation = 'source-over';
+
+            tCtx.fillStyle = TINT;
+            tCtx.fillRect(0, 0, w, h);
         }
 
         function draw() {
             if (!bgVideo.videoWidth || trailCanvas.width === 0) return;
+            const w = geom.cw;
+            const h = geom.ch;
 
-            tCtx.clearRect(0, 0, trailCanvas.width, trailCanvas.height);
-            drawMask();
-            tCtx.globalCompositeOperation = 'source-in';
-            drawVideoThroughMask();
-            tCtx.globalCompositeOperation = 'source-over';
+            if (canvasInvert) {
+                const rect = coverRect();
+                const covered = wave.active && wave.radius === wave.targetRadius;
+
+                if (covered) {
+                    // Волна накрыла всю карточку — просто обычное видео, без лишних слоёв
+                    drawVideo(tCtx, rect, w);
+                } else {
+                    drawInvertedBackdrop(rect);
+
+                    if (wave.radius > 0.5 || points.length > 1) {
+                        lCtx.clearRect(0, 0, w, h);
+                        drawMask(lCtx);
+                        lCtx.globalCompositeOperation = 'source-in';
+                        drawVideo(lCtx, rect, w);
+                        lCtx.globalCompositeOperation = 'source-over';
+                        tCtx.drawImage(layer, 0, 0, w, h);
+                    }
+                }
+            } else {
+                // Десктоп: инверсию делает backdrop-filter, здесь только «нормальное» видео в маске
+                tCtx.clearRect(0, 0, w, h);
+                drawMask(tCtx);
+                tCtx.globalCompositeOperation = 'source-in';
+                drawVideo(tCtx, coverRect(), w);
+                tCtx.globalCompositeOperation = 'source-over';
+            }
 
             painted = true;
             maskDirty = false;
@@ -781,11 +873,10 @@
                 maskDirty = true;
             }
 
-            const hasContent = points.length > 0 || wave.radius > 0.5;
-            if (!hasContent) {
-                // Пустой canvas не трогаем каждый кадр — достаточно один раз стереть
+            if (!canvasInvert && points.length === 0 && wave.radius <= 0.5) {
+                // Десктоп: пустой canvas не трогаем каждый кадр — достаточно один раз стереть
                 if (painted) {
-                    tCtx.clearRect(0, 0, trailCanvas.width, trailCanvas.height);
+                    tCtx.clearRect(0, 0, geom.cw, geom.ch);
                     painted = false;
                 }
                 return;
