@@ -102,6 +102,10 @@
 
     const particleScale = () => (isTouchLike() ? TOUCH_SCALE : DESKTOP_SCALE)[tier];
 
+    // Диагностика для ?fps: помогает понять, что происходит в момент «слёта» инверсии
+    const diag = { err: '', ev: '', draws: 0, vfc: 0, prevDraws: 0, prevVfc: 0 };
+    const stamp = (name) => { diag.ev = `${name}@${(performance.now() / 1000).toFixed(1)}s`; };
+
     const perf = { frames: 0, acc: 0, bad: 0, warmup: 120, hud: null, hudAcc: 0, hudFrames: 0 };
 
     function setTier(next) {
@@ -125,7 +129,15 @@
             perf.hudFrames++;
             if (perf.hudAcc >= 500) {
                 const ms = perf.hudAcc / perf.hudFrames;
-                perf.hud.textContent = `${(1000 / ms).toFixed(0)} fps · ${ms.toFixed(1)} ms · tier ${tier}`;
+                const dr = (diag.draws - diag.prevDraws) * (1000 / perf.hudAcc);
+                const vf = (diag.vfc - diag.prevVfc) * (1000 / perf.hudAcc);
+                diag.prevDraws = diag.draws;
+                diag.prevVfc = diag.vfc;
+                perf.hud.textContent =
+                    `${(1000 / ms).toFixed(0)} fps · ${ms.toFixed(1)} ms · tier ${tier}\n` +
+                    `draw ${dr.toFixed(0)}/s · vfc ${vf.toFixed(0)}/s · rs ${bgVideo.readyState}${bgVideo.paused ? ' PAUSED' : ''}\n` +
+                    `cv ${trailCanvas.width}x${trailCanvas.height} · ${diag.ev || '-'}` +
+                    (diag.err ? `\nERR ${diag.err}` : '');
                 perf.hudAcc = 0;
                 perf.hudFrames = 0;
             }
@@ -148,7 +160,7 @@
         const hud = document.createElement('div');
         hud.style.cssText =
             'position:fixed;left:6px;top:6px;z-index:20000;padding:3px 7px;border-radius:6px;' +
-            'font:11px/1.3 monospace;color:#3f3;background:rgba(0,0,0,.65);pointer-events:none';
+            'font:11px/1.3 monospace;white-space:pre;color:#3f3;background:rgba(0,0,0,.65);pointer-events:none';
         document.body.appendChild(hud);
         perf.hud = hud;
     }
@@ -596,6 +608,7 @@
         const videoFrameAware = 'requestVideoFrameCallback' in HTMLVideoElement.prototype;
         if (videoFrameAware) {
             const onFrame = () => {
+                diag.vfc++;
                 videoDirty = true;
                 bgVideo.requestVideoFrameCallback(onFrame);
             };
@@ -650,6 +663,7 @@
             isNormal = wave.active;
             card.classList.toggle(NORMAL_MODE, wave.active);
             maskDirty = true;
+            stamp('click');
         });
 
         // pointermove + getCoalescedEvents ловят все промежуточные точки при резком движении
@@ -847,12 +861,25 @@
                 tCtx.globalCompositeOperation = 'source-over';
             }
 
+            diag.draws++;
             painted = true;
             maskDirty = false;
             videoDirty = !videoFrameAware; // без rVFC считаем, что кадр всегда новый
         }
 
-        return function frame() {
+        // Принудительно пересоздаём буферы canvas и перерисовываем (после касаний ползунка).
+        function kick() {
+            ratio = 0;             // заставит syncCanvasSize заново выделить все холсты
+            geomDirty = true;
+            trailSizeDirty = true;
+            maskDirty = true;
+            videoDirty = true;
+        }
+
+        frame.frame_kick = kick;
+        return frame;
+
+        function frame() {
             if (bgVideo.readyState < 2) return;
 
             ensureRects();
@@ -883,7 +910,7 @@
             }
 
             if (maskDirty || videoDirty) draw();
-        };
+        }
     })();
 
     /* =====================================================================
@@ -1202,9 +1229,9 @@
         monitorFrame(now - prevTs);
         prevTs = now;
 
-        drawParticles();
-        trail();
-        visualizerFrame(now);
+        try { drawParticles(); } catch (e) { diag.err = 'particles: ' + (e && e.message); }
+        try { trail(); } catch (e) { diag.err = 'trail: ' + (e && e.message); }
+        try { visualizerFrame(now); } catch (e) { diag.err = 'vis: ' + (e && e.message); }
     }
     requestAnimationFrame(mainLoop);
 
@@ -1263,27 +1290,34 @@
 
     /* ---------- состояние громкости ----------
        Флаг videoAudioFinished означает «включена музыка» (звук видео при этом всегда выключен). */
+    // Пишем свойства медиа-элементов только если они реально меняются:
+    // лишние присваивания volume/muted у <video> заставляют Safari перестраивать его слой.
+    const setProp = (el, key, value) => { if (el[key] !== value) el[key] = value; };
+
     function applyVolume() {
         const level = isMuted ? 0 : volume;
         if (masterGain) {
-            masterGain.gain.value = level;
-            bgVideo.volume = 1;
-            customAudio.volume = 1;
-            bgVideo.muted = videoAudioFinished;
-            customAudio.muted = false;
+            if (masterGain.gain.value !== level) masterGain.gain.value = level;
+            setProp(bgVideo, 'volume', 1);
+            setProp(customAudio, 'volume', 1);
+            setProp(bgVideo, 'muted', videoAudioFinished);
+            setProp(customAudio, 'muted', false);
         } else {
-            bgVideo.volume = level;
-            customAudio.volume = level;
-            bgVideo.muted = videoAudioFinished || level === 0;
-            customAudio.muted = level === 0;
+            setProp(bgVideo, 'volume', level);
+            setProp(customAudio, 'volume', level);
+            setProp(bgVideo, 'muted', videoAudioFinished || level === 0);
+            setProp(customAudio, 'muted', level === 0);
         }
     }
 
     function updateVolumeIcon() {
         const showMute = isMuted || volume === 0;
 
-        muteIcon.src = showMute ? ICONS.mute : ICONS.volume;
-        muteIcon.alt = showMute ? 'Mute' : 'Vol';
+        const nextIcon = showMute ? ICONS.mute : ICONS.volume;
+        if (muteIcon.getAttribute('src') !== nextIcon) {
+            muteIcon.src = nextIcon;
+            muteIcon.alt = showMute ? 'Mute' : 'Vol';
+        }
     }
 
     function syncSlider() {
@@ -1340,7 +1374,19 @@
         updateVolumeIcon();
         updateSourceButton();
 
+        // После любого касания блока громкости принудительно обновляем canvas карточки
+        const kickAfterTouch = () => {
+            stamp('vol-end');
+            trail.frame_kick();
+            setTimeout(trail.frame_kick, 120);
+            setTimeout(trail.frame_kick, 500);
+        };
+        ['pointerup', 'pointercancel', 'touchend', 'change'].forEach((evt) => {
+            volumeControl.addEventListener(evt, kickAfterTouch, { passive: true });
+        });
+
         volumeSlider.addEventListener('input', (e) => {
+            stamp('vol-input');
             const val = parseFloat(e.target.value);
 
             if (val > 0) {
