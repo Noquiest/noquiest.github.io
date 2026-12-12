@@ -1018,3 +1018,10 @@ input[type="range"] {
 :root[data-inv="canvas"] .sub-5-div {
     z-index: 3;
 }
+
+/* Телефоны: био-текст в две строки — по предложению в каждой (перенос задан в index.html) */
+@media (pointer: coarse), (max-width: 800px) {
+    #bio-text {
+        white-space: pre-line;
+    }
+}

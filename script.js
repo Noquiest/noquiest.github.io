@@ -15,7 +15,7 @@
     const entryOverlay = $('entry-overlay');
     const choiceButtons = document.querySelectorAll('.choice-btn');
     const bioElement = $('bio-text');
-    const trailCanvas = $('trail-canvas');
+    let trailCanvas = $('trail-canvas'); // при «лечении» слоя заменяется новым элементом
     const visCanvas = $('audio-visualizer');
     const midDiv = document.querySelector('.mid_div');
 
@@ -573,7 +573,7 @@
        Canvas перерисовывается только при новом кадре видео или изменении маски.
        ===================================================================== */
     const trail = (function initTrail() {
-        const tCtx = trailCanvas.getContext('2d');
+        let tCtx = trailCanvas.getContext('2d');
 
         // На телефонах Safari нестабильно держит backdrop-filter над живым видео: эффект пропадает
         // при любой перерисовке внутри карточки и возвращается с задержкой. Поэтому там инверсию
@@ -681,6 +681,7 @@
             card.classList.toggle(NORMAL_MODE, wave.active);
             maskDirty = true;
             stamp('click');
+            healSoon();
         });
 
         // pointermove + getCoalescedEvents ловят все промежуточные точки при резком движении
@@ -884,16 +885,34 @@
             videoDirty = !videoFrameAware; // без rVFC считаем, что кадр всегда новый
         }
 
-        // Принудительно пересоздаём буферы canvas и перерисовываем (после касаний ползунка).
+        // Safari на iPhone иногда на несколько секунд перестаёт показывать слой с этим canvas,
+        // хотя рисование идёт (счётчик draw/s не падает). Лечим заменой на НОВЫЙ элемент canvas:
+        // браузер создаёт для него слой заново. Рисуем сразу же, чтобы не было мигания.
         function kick() {
-            ratio = 0;             // заставит syncCanvasSize заново выделить все холсты
+            if (!canvasInvert) return;
+            const fresh = trailCanvas.cloneNode(false);
+            fresh.removeAttribute('width');
+            fresh.removeAttribute('height');
+            trailCanvas.parentNode.replaceChild(fresh, trailCanvas);
+            trailCanvas = fresh;
+            tCtx = trailCanvas.getContext('2d');
+            ratio = 0;
             geomDirty = true;
-            trailSizeDirty = true;
+            ensureRects();
+            syncCanvasSize();
             maskDirty = true;
-            videoDirty = true;
+            draw();
+            stamp('heal');
         }
 
-        frame.frame_kick = kick;
+        // Серия «лечений» после касания: потеря слоя длится до нескольких секунд
+        const HEAL_AT = [60, 300, 800, 1600, 2800, 4500, 6500];
+        let healTimers = [];
+        function healSoon() {
+            healTimers.forEach(clearTimeout);
+            healTimers = HEAL_AT.map((ms) => setTimeout(kick, ms));
+        }
+        frame.heal = healSoon;
         return frame;
 
         function frame() {
@@ -955,7 +974,7 @@
                 let out = '';
                 for (let i = 0; i < chars.length; i++) {
                     const ch = chars[i];
-                    out += ch === ' ' ? ' ' : ((i < iteration) === scrambleBelow ? randomChar() : ch);
+                    out += ch === ' ' || ch === '\n' ? ch : ((i < iteration) === scrambleBelow ? randomChar() : ch);
                 }
                 textNode.nodeValue = out;
 
@@ -1391,13 +1410,8 @@
         updateVolumeIcon();
         updateSourceButton();
 
-        // После любого касания блока громкости принудительно обновляем canvas карточки
-        const kickAfterTouch = () => {
-            stamp('vol-end');
-            trail.frame_kick();
-            setTimeout(trail.frame_kick, 120);
-            setTimeout(trail.frame_kick, 500);
-        };
+        // После любого касания блока громкости запускаем «лечение» слоя карточки
+        const kickAfterTouch = () => { stamp('vol-end'); trail.heal(); };
         ['pointerup', 'pointercancel', 'touchend', 'change'].forEach((evt) => {
             volumeControl.addEventListener(evt, kickAfterTouch, { passive: true });
         });
