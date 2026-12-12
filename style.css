@@ -1005,3 +1005,16 @@ input[type="range"] {
     backdrop-filter: none;
     background-color: transparent;
 }
+
+/* Телефоны: canvas с фоном карточки лежит рядом с ней (между видео и карточкой), а не внутри */
+#trail-canvas.trail-outside {
+    position: fixed;
+    inset: auto;
+    left: 0;
+    top: 0;
+    z-index: 2;
+}
+
+:root[data-inv="canvas"] .sub-5-div {
+    z-index: 3;
+}

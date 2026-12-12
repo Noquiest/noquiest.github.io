@@ -581,6 +581,14 @@
         const canvasInvert = isTouchLike();
         root.dataset.inv = canvasInvert ? 'canvas' : 'css';
 
+        // Вложенные слои внутри карточки (backdrop-filter и canvas) в Safari на iPhone иногда
+        // перестают отображаться, хотя рисование идёт. Поэтому canvas выносим из карточки:
+        // он становится соседним слоем прямо под ней и позиционируется по её размерам.
+        if (canvasInvert) {
+            card.parentNode.insertBefore(trailCanvas, card);
+            trailCanvas.classList.add('trail-outside');
+        }
+
         const layer = document.createElement('canvas');   // «нормальное» видео сквозь маску
         const lCtx = layer.getContext('2d');
         const blurA = document.createElement('canvas');   // две маленькие копии видео = дешёвое размытие
@@ -618,6 +626,15 @@
         function syncCanvasSize() {
             if (!trailSizeDirty) return;
             trailSizeDirty = false;
+
+            if (canvasInvert) {
+                const st = trailCanvas.style;
+                st.left = `${geom.left + geom.bl}px`;
+                st.top = `${geom.top + geom.bt}px`;
+                st.width = `${geom.cw}px`;
+                st.height = `${geom.ch}px`;
+                st.borderRadius = `${Math.max(0, geom.radius - geom.bl)}px`;
+            }
 
             const r = canvasInvert ? Math.min(window.devicePixelRatio || 1, 2) : 1;
             const w = Math.round(geom.cw * r);
