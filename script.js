@@ -589,12 +589,20 @@
             trailCanvas.classList.add('trail-outside');
         }
 
-        const layer = document.createElement('canvas');   // «нормальное» видео сквозь маску
+        // Safari при drawImage(video) игнорирует режимы композиции (source-in и т.п.) и рисует видео
+        // целиком, поэтому «видео сквозь маску» делаем так: маска рисуется в отдельный canvas,
+        // видео — в слой целиком (обычным source-over), а маска применяется к слою
+        // через destination-in уже как КАРТИНКА (canvas -> canvas), без участия видео.
+        const maskCanvas = document.createElement('canvas');
+        const mCtx = maskCanvas.getContext('2d');
+        const layer = document.createElement('canvas');   // «нормальное» видео, вырезанное по маске
         const lCtx = layer.getContext('2d');
-        const blurA = document.createElement('canvas');   // две маленькие копии видео = дешёвое размытие
-        const blurB = document.createElement('canvas');
-        const bACtx = blurA.getContext('2d');
-        const bBCtx = blurB.getContext('2d');
+        // Размытие фона: пирамида 1/2 -> 1/4 -> 1/8 и обратно, каждый шаг ровно в 2 раза —
+        // так билинейная интерполяция даёт плавный градиент, а не крупные «пиксели»
+        const blur = [0, 1, 2].map(() => {
+            const cv = document.createElement('canvas');
+            return { cv, c: cv.getContext('2d') };
+        });
         let ratio = 1;
 
         const LINE_THICKNESS = 4;
@@ -646,14 +654,17 @@
             trailCanvas.height = h;
             tCtx.setTransform(r, 0, 0, r, 0, 0); // дальше рисуем в CSS-пикселях
 
+            maskCanvas.width = layer.width = w;
+            maskCanvas.height = layer.height = h;
+            mCtx.setTransform(r, 0, 0, r, 0, 0);
+            lCtx.setTransform(r, 0, 0, r, 0, 0);
+
             if (canvasInvert) {
-                layer.width = w;
-                layer.height = h;
-                lCtx.setTransform(r, 0, 0, r, 0, 0);
-                blurA.width = Math.max(8, Math.round(geom.cw / 3));
-                blurA.height = Math.max(8, Math.round(geom.ch / 3));
-                blurB.width = Math.max(4, Math.round(geom.cw / 9));
-                blurB.height = Math.max(4, Math.round(geom.ch / 9));
+                blur.forEach((b, i) => {
+                    const k = 2 ** (i + 1);
+                    b.cv.width = Math.max(4, Math.round(geom.cw / k));
+                    b.cv.height = Math.max(4, Math.round(geom.ch / k));
+                });
             }
             maskDirty = true;
         }
@@ -825,13 +836,17 @@
             }
 
             if (tier === 0) {
-                // Видео -> 1/3 -> 1/9 -> растягиваем обратно с интерполяцией: это и есть размытие
-                const k = blurA.width / w;
-                drawVideo(bACtx, { x: rect.x * k, y: rect.y * k, w: rect.w * k, h: rect.h * k }, blurA.width);
-                bBCtx.drawImage(blurA, 0, 0, blurB.width, blurB.height);
+                const [b1, b2, b3] = blur;
+                for (const b of blur) { b.c.imageSmoothingEnabled = true; b.c.imageSmoothingQuality = 'high'; }
+                const k = b1.cv.width / w;
+                drawVideo(b1.c, { x: rect.x * k, y: rect.y * k, w: rect.w * k, h: rect.h * k }, b1.cv.width);
+                b2.c.drawImage(b1.cv, 0, 0, b2.cv.width, b2.cv.height);   // вниз
+                b3.c.drawImage(b2.cv, 0, 0, b3.cv.width, b3.cv.height);
+                b2.c.drawImage(b3.cv, 0, 0, b2.cv.width, b2.cv.height);   // и обратно вверх
+                b1.c.drawImage(b2.cv, 0, 0, b1.cv.width, b1.cv.height);
                 tCtx.imageSmoothingEnabled = true;
                 tCtx.imageSmoothingQuality = 'high';
-                tCtx.drawImage(blurB, 0, 0, w, h);
+                tCtx.drawImage(b1.cv, 0, 0, w, h);
             } else {
                 drawVideo(tCtx, rect, w); // уровень 1: без размытия
             }
@@ -846,13 +861,25 @@
             tCtx.fillRect(0, 0, w, h);
         }
 
+        // Обычное видео, вырезанное по маске (волна + шлейф), готовое слоем в layer
+        function renderMaskedVideo(rect, w, h) {
+            mCtx.clearRect(0, 0, w, h);
+            drawMask(mCtx);
+
+            lCtx.globalCompositeOperation = 'source-over';
+            drawVideo(lCtx, rect, w);                    // видео целиком, обычным способом
+            lCtx.globalCompositeOperation = 'destination-in';
+            lCtx.drawImage(maskCanvas, 0, 0, w, h);      // маска как картинка — работает везде
+            lCtx.globalCompositeOperation = 'source-over';
+        }
+
         function draw() {
             if (!bgVideo.videoWidth || trailCanvas.width === 0) return;
             const w = geom.cw;
             const h = geom.ch;
+            const rect = coverRect();
 
             if (canvasInvert) {
-                const rect = coverRect();
                 const covered = wave.active && wave.radius === wave.targetRadius;
 
                 if (covered) {
@@ -862,21 +889,15 @@
                     drawInvertedBackdrop(rect);
 
                     if (wave.radius > 0.5 || points.length > 1) {
-                        lCtx.clearRect(0, 0, w, h);
-                        drawMask(lCtx);
-                        lCtx.globalCompositeOperation = 'source-in';
-                        drawVideo(lCtx, rect, w);
-                        lCtx.globalCompositeOperation = 'source-over';
+                        renderMaskedVideo(rect, w, h);
                         tCtx.drawImage(layer, 0, 0, w, h);
                     }
                 }
             } else {
                 // Десктоп: инверсию делает backdrop-filter, здесь только «нормальное» видео в маске
+                renderMaskedVideo(rect, w, h);
                 tCtx.clearRect(0, 0, w, h);
-                drawMask(tCtx);
-                tCtx.globalCompositeOperation = 'source-in';
-                drawVideo(tCtx, coverRect(), w);
-                tCtx.globalCompositeOperation = 'source-over';
+                tCtx.drawImage(layer, 0, 0, w, h);
             }
 
             diag.draws++;
