@@ -611,6 +611,9 @@
         const MIN_STEP = 2;           // минимальный сдвиг мыши для новой точки, px
         const REWIND_EVERY = 10000;   // раз в 10 с хвост «убегает»
         const WAVE_EASING = 0.07;
+        const BLUR_DIV = 3;      // во сколько раз уменьшаем картинку перед размытием
+        const BLUR_MARGIN = 14;  // поля вокруг карточки, CSS px
+        const BLUR_TAPS = 9;     // сколько сдвинутых копий усредняем в каждом проходе (±4 px рабочего размера)
         const TINT = 'rgba(0, 0, 0, 0.25)'; // тот же полупрозрачный фон, что у карточки
 
         const points = [];
@@ -627,6 +630,14 @@
                 diag.vfc++;
                 videoDirty = true;
                 bgVideo.requestVideoFrameCallback(onFrame);
+                // На телефоне рисуем прямо здесь: иначе картинка в карточке выходит на кадр позже самого видео
+                if (canvasInvert && started && bgVideo.readyState >= 2) {
+                    try {
+                        ensureRects();
+                        syncCanvasSize();
+                        draw();
+                    } catch (e) { diag.err = 'vfc: ' + (e && e.message); }
+                }
             };
             bgVideo.requestVideoFrameCallback(onFrame);
         }
@@ -660,10 +671,11 @@
             lCtx.setTransform(r, 0, 0, r, 0, 0);
 
             if (canvasInvert) {
-                blur.forEach((b, i) => {
-                    const k = 2 ** (i + 1);
-                    b.cv.width = Math.max(4, Math.round(geom.cw / k));
-                    b.cv.height = Math.max(4, Math.round(geom.ch / k));
+                // рабочий размер размытия: 1/3 карточки + поля по краям (чтобы сдвиги не оголяли края)
+                blur.forEach((b) => {
+                    b.cv.width = Math.max(8, Math.round((geom.cw + 2 * BLUR_MARGIN) / BLUR_DIV));
+                    b.cv.height = Math.max(8, Math.round((geom.ch + 2 * BLUR_MARGIN) / BLUR_DIV));
+                    b.c.imageSmoothingEnabled = true;
                 });
             }
             maskDirty = true;
@@ -836,17 +848,35 @@
             }
 
             if (tier === 0) {
+                // Размытие без увеличения мелкой картинки в разы (Safari делает это ступеньками):
+                // 1) видео -> 1/3 размера, 2) усредняем сдвинутые копии по горизонтали,
+                // 3) то же по вертикали, 4) растягиваем в 3 раза, усредняя 4 копии со сдвигом в ~1 px.
                 const [b1, b2, b3] = blur;
-                for (const b of blur) { b.c.imageSmoothingEnabled = true; b.c.imageSmoothingQuality = 'high'; }
-                const k = b1.cv.width / w;
-                drawVideo(b1.c, { x: rect.x * k, y: rect.y * k, w: rect.w * k, h: rect.h * k }, b1.cv.width);
-                b2.c.drawImage(b1.cv, 0, 0, b2.cv.width, b2.cv.height);   // вниз
-                b3.c.drawImage(b2.cv, 0, 0, b3.cv.width, b3.cv.height);
-                b2.c.drawImage(b3.cv, 0, 0, b2.cv.width, b2.cv.height);   // и обратно вверх
-                b1.c.drawImage(b2.cv, 0, 0, b1.cv.width, b1.cv.height);
+                const bw = b1.cv.width;
+                const bh = b1.cv.height;
+                const k = bw / (w + 2 * BLUR_MARGIN);
+                drawVideo(b1.c, { x: (rect.x + BLUR_MARGIN) * k, y: (rect.y + BLUR_MARGIN) * k, w: rect.w * k, h: rect.h * k }, bw);
+
+                const half = (BLUR_TAPS - 1) / 2;
+                for (let i = 0; i < BLUR_TAPS; i++) {
+                    b2.c.globalAlpha = 1 / (i + 1);                 // бегущее среднее
+                    b2.c.drawImage(b1.cv, i - half, 0);
+                }
+                b2.c.globalAlpha = 1;
+                for (let i = 0; i < BLUR_TAPS; i++) {
+                    b3.c.globalAlpha = 1 / (i + 1);
+                    b3.c.drawImage(b2.cv, 0, i - half);
+                }
+                b3.c.globalAlpha = 1;
+
+                const fx = [-0.6, 0.6, -0.6, 0.6];
+                const fy = [-0.6, -0.6, 0.6, 0.6];
                 tCtx.imageSmoothingEnabled = true;
-                tCtx.imageSmoothingQuality = 'high';
-                tCtx.drawImage(b1.cv, 0, 0, w, h);
+                for (let i = 0; i < 4; i++) {
+                    tCtx.globalAlpha = 1 / (i + 1);
+                    tCtx.drawImage(b3.cv, -BLUR_MARGIN + fx[i], -BLUR_MARGIN + fy[i], w + 2 * BLUR_MARGIN, h + 2 * BLUR_MARGIN);
+                }
+                tCtx.globalAlpha = 1;
             } else {
                 drawVideo(tCtx, rect, w); // уровень 1: без размытия
             }
